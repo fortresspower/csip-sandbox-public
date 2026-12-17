@@ -18,7 +18,7 @@ import {
 export interface AssignmentDiscoveryOptions {
   resources: ResourceClient;
   store: SessionStore;
-  /** Optional client-certificate LFDI for recognising an aggregator EndDevice in EndDeviceList. */
+  /** Overrides resources.aggregatorLfdi with the client certificate's canonical lowercase LFDI. */
   aggregatorLfdi?: string;
   maxResources?: number;
   /** Maximum simultaneous nested resource reads. Hard-capped at eight. */

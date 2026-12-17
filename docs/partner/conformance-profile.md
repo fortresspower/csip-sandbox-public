@@ -53,9 +53,15 @@ and retry behavior at the agreed fleet tier before production approval.
 
 ## Device identity and assignments
 
-An EndDevice LFDI is 40 lowercase hexadecimal characters and is stable for one partner/site
-relationship. Fortress sends it in-band; the partner stores the posted identity and returns it
-through discovery. Duplicate or ambiguous LFDIs are an error.
+An EndDevice LFDI is stable for one partner/site relationship. Client-core callers supply
+40 lowercase hexadecimal characters. Fortress posts the identity in-band and the partner
+stores it for discovery. Enrollment, assignment discovery, and telemetry match server-returned
+EndDevice `lFDI` and MirrorUsagePoint `deviceLFDI` values regardless of hexadecimal case.
+Case differences do not distinguish devices. Duplicate or ambiguous identities remain an error.
+
+The partner may include the aggregator's own EndDevice in the EndDeviceList. Assignment
+discovery skips an entry outside the known registrations only if its LFDI matches the
+aggregator LFDI. Any other unknown LFDI invalidates the assignment snapshot.
 
 The partner owns assignments. Only EndDevices whose discovered FunctionSetAssignments link to a
 DERProgram are targets for that program. Fortress intersects those LFDIs with its registered,

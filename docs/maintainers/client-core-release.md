@@ -89,9 +89,7 @@ artifacts with the merged source provenance; do not relabel or replace a 0.4.1 a
 
 ## 0.6.0 release note
 
-`AssignmentDiscovery`, `EndDeviceEnrollment` and `TelemetryPublisher` compare server-provided
-LFDIs in lowercase. Callers must still supply canonical lowercase LFDIs.
-`AssignmentDiscovery` recognises the aggregator's own `EndDevice` (matching the client certificate's derived
-LFDI) in `EndDeviceList` so discovery can select child devices. `CsipTransport`, `ResourceClient`, and `AssignmentDiscoveryOptions` expose an
-optional `aggregatorLfdi`, derived automatically from `tls.certificate` by
-`createCsipTransport`.
+Adds `aggregatorLfdi` to `CsipTransport`, `ResourceClient`, and `AssignmentDiscoveryOptions`.
+`createCsipTransport` derives it from `tls.certificate` when available. See
+[Device identity and assignments](../partner/conformance-profile.md#device-identity-and-assignments)
+for server LFDI matching and aggregator handling.
