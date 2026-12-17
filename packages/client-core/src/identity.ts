@@ -20,14 +20,6 @@ export function isCanonicalLfdi(value: string): boolean {
   return LFDI_PATTERN.test(value);
 }
 
-/** Normalizes a 40-character hexadecimal LFDI to its canonical lowercase form. */
-export function normalizeLfdi(value: string): string {
-  if (!HEX_LFDI_PATTERN.test(value)) {
-    throw new Error('LFDI must be 40 hexadecimal characters');
-  }
-  return value.toLowerCase();
-}
-
 /** Returns the canonical lowercase LFDI when valid 40-character hex, or undefined otherwise. */
 export function tryNormalizeLfdi(value: string): string | undefined {
   return HEX_LFDI_PATTERN.test(value) ? value.toLowerCase() : undefined;

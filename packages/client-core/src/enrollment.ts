@@ -1,6 +1,6 @@
 import { CsipProtocolError } from './types.js';
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
-import { tryNormalizeLfdi } from './identity.js';
+import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
 import type { SessionStore, StoredEndDevice } from './session-store.js';
 import {
   DEFAULT_WORK_CONCURRENCY,
@@ -44,18 +44,17 @@ export class EndDeviceEnrollment {
   }
 
   reconcile(deviceCapabilityHref: string, lFDI: string): Promise<StoredEndDevice> {
-    let target: string;
     let capabilityKey: string;
     try {
-      target = this.#normalizeTarget(lFDI);
+      this.#validateTarget(lFDI);
       capabilityKey = this.#resources.canonicalHref(deviceCapabilityHref);
     } catch (error) {
       return Promise.reject(error);
     }
-    const key = `${capabilityKey}\0${target}`;
+    const key = `${capabilityKey}\0${lFDI}`;
     const existing = this.#inFlight.get(key);
     if (existing) return existing;
-    const pending = this.#reconcileMany(deviceCapabilityHref, [target])
+    const pending = this.#reconcileMany(deviceCapabilityHref, [lFDI])
       .then(({ devices }) => devices[0])
       .finally(() => this.#inFlight.delete(key));
     this.#inFlight.set(key, pending);
@@ -104,8 +103,8 @@ export class EndDeviceEnrollment {
   }
 
   async remove(lFDI: string): Promise<void> {
-    const target = tryNormalizeLfdi(lFDI) ?? lFDI;
-    const stored = await this.#store.loadEndDevice(target);
+    this.#validateTarget(lFDI);
+    const stored = await this.#store.loadEndDevice(lFDI);
     if (!stored) return;
     await this.#store.saveEndDevice({ ...stored, eligible: false });
     try {
@@ -113,7 +112,7 @@ export class EndDeviceEnrollment {
     } catch (error) {
       if (!(error instanceof CsipProtocolError) || error.status !== 404) throw error;
     }
-    await this.#store.removeEndDevice(target);
+    await this.#store.removeEndDevice(lFDI);
   }
 
   async #reconcileMany(
@@ -184,24 +183,20 @@ export class EndDeviceEnrollment {
     return indexed;
   }
 
-  #normalizeTarget(lFDI: string): string {
-    const normalized = tryNormalizeLfdi(lFDI);
-    if (normalized === undefined) {
-      throw new CsipDiscoveryError('EndDevice LFDI must be 40 hexadecimal characters');
+  #validateTarget(lFDI: string): void {
+    if (!isCanonicalLfdi(lFDI)) {
+      throw new CsipDiscoveryError('EndDevice LFDI must be 40 lowercase hexadecimal characters');
     }
-    return normalized;
   }
 
   #validateTargets(lFDIs: Iterable<string>): string[] {
-    const targets: string[] = [];
     const seen = new Set<string>();
-    for (const raw of lFDIs) {
-      const lFDI = this.#normalizeTarget(raw);
+    for (const lFDI of lFDIs) {
+      this.#validateTarget(lFDI);
       if (seen.has(lFDI)) throw new CsipDiscoveryError(`EndDevice reconciliation contains duplicate LFDI ${lFDI}`);
       seen.add(lFDI);
-      targets.push(lFDI);
     }
-    return targets;
+    return [...seen];
   }
 
   #storedDevice(lFDI: string, href: string | undefined): StoredEndDevice {

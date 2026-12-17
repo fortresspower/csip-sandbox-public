@@ -1,5 +1,5 @@
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
-import { tryNormalizeLfdi } from './identity.js';
+import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
 import {
   controlAdmissionState,
   type AssignedProgram,
@@ -44,13 +44,12 @@ export class AssignmentDiscovery {
   constructor(options: AssignmentDiscoveryOptions) {
     this.#resources = options.resources;
     this.#store = options.store;
-    const rawAggregatorLfdi = options.aggregatorLfdi ?? options.resources.aggregatorLfdi;
-    if (rawAggregatorLfdi !== undefined) {
-      const normalized = tryNormalizeLfdi(rawAggregatorLfdi);
-      if (normalized === undefined) {
-        throw new CsipDiscoveryError(`aggregator LFDI is invalid: ${rawAggregatorLfdi}`);
+    const aggregatorLfdi = options.aggregatorLfdi ?? options.resources.aggregatorLfdi;
+    if (aggregatorLfdi !== undefined) {
+      if (!isCanonicalLfdi(aggregatorLfdi)) {
+        throw new CsipDiscoveryError(`aggregator LFDI is invalid: ${aggregatorLfdi}`);
       }
-      this.#aggregatorLfdi = normalized;
+      this.#aggregatorLfdi = aggregatorLfdi;
     }
     this.#maxResources = options.maxResources ?? DEFAULT_MAX_ASSIGNMENT_RESOURCES;
     this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
@@ -89,21 +88,15 @@ export class AssignmentDiscovery {
     options: AssignmentReconcileOptions,
   ): Promise<AssignmentSnapshot> {
     throwIfAborted(options.signal);
-    const normalizedKnown = new Set<string>();
     for (const lFDI of knownLFDIs) {
-      const normalized = tryNormalizeLfdi(lFDI);
-      if (normalized === undefined) throw new CsipDiscoveryError(`known registration LFDI is invalid: ${lFDI}`);
-      normalizedKnown.add(normalized);
+      if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError(`known registration LFDI is invalid: ${lFDI}`);
     }
-    const normalizedEligible = new Set<string>();
     for (const lFDI of eligibleLFDIs) {
-      const normalized = tryNormalizeLfdi(lFDI);
-      if (normalized === undefined || !normalizedKnown.has(normalized)) {
+      if (!knownLFDIs.has(lFDI)) {
         throw new CsipDiscoveryError(`eligible LFDI is not a known registration: ${lFDI}`);
       }
-      normalizedEligible.add(normalized);
     }
-    const assignmentReadLFDIs = new Set(normalizedEligible);
+    const assignmentReadLFDIs = new Set(eligibleLFDIs);
     const now = this.#now();
     for (const control of await this.#store.listControls()) {
       const admissionState = controlAdmissionState(control);
@@ -111,8 +104,7 @@ export class AssignmentDiscovery {
       const end = control.intent.interval.start + control.intent.interval.duration;
       if ((admissionState !== 'accepted' && admissionState !== 'uncertain') || !active || now >= end) continue;
       for (const lFDI of control.intent.assignedLFDIs) {
-        const normalized = tryNormalizeLfdi(lFDI);
-        if (normalized !== undefined && normalizedKnown.has(normalized)) assignmentReadLFDIs.add(normalized);
+        if (knownLFDIs.has(lFDI)) assignmentReadLFDIs.add(lFDI);
       }
     }
     let resourceCount = 0;
@@ -136,7 +128,7 @@ export class AssignmentDiscovery {
       if (normalized === undefined) throw new CsipDiscoveryError(`EndDeviceList contains invalid LFDI ${device.lFDI}`);
       if (seen.has(normalized)) throw new CsipDiscoveryError(`EndDeviceList contains duplicate LFDI ${device.lFDI}`);
       seen.add(normalized);
-      if (!normalizedKnown.has(normalized)) {
+      if (!knownLFDIs.has(normalized)) {
         if (this.#aggregatorLfdi !== undefined && normalized === this.#aggregatorLfdi) continue;
         throw new CsipDiscoveryError(`EndDeviceList contains unknown LFDI ${device.lFDI}`);
       }

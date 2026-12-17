@@ -350,10 +350,10 @@ describe('assignment discovery', () => {
     const discovery = new AssignmentDiscovery({
       resources,
       store,
-      aggregatorLfdi: aggregatorLfdi.toUpperCase(),
+      aggregatorLfdi,
     });
 
-    const snapshot = await discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi.toUpperCase()]));
+    const snapshot = await discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi]));
     expect(readAggregatorFsa).toBe(false);
     expect(snapshot).toEqual({
       valid: true,

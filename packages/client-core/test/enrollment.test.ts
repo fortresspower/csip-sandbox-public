@@ -273,7 +273,7 @@ describe('in-band EndDevice enrollment', () => {
       store,
     });
 
-    const result = await enrollment.reconcileFleet(`${fixture.prefix}/sep2/dcap`, [childLfdi.toUpperCase()]);
+    const result = await enrollment.reconcileFleet(`${fixture.prefix}/sep2/dcap`, [childLfdi]);
     expect(result.inventoryChanged).toBe(true);
     expect(result.devices).toEqual([{
       lFDI: childLfdi,
