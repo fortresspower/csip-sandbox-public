@@ -1,6 +1,6 @@
 import { CsipProtocolError } from './types.js';
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
-import { isCanonicalLfdi } from './identity.js';
+import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
 import type { SessionStore, StoredEndDevice } from './session-store.js';
 import {
   DEFAULT_WORK_CONCURRENCY,
@@ -44,11 +44,9 @@ export class EndDeviceEnrollment {
   }
 
   reconcile(deviceCapabilityHref: string, lFDI: string): Promise<StoredEndDevice> {
-    if (!isCanonicalLfdi(lFDI)) {
-      return Promise.reject(new CsipDiscoveryError('EndDevice LFDI must be 40 lowercase hexadecimal characters'));
-    }
     let capabilityKey: string;
     try {
+      this.#validateTarget(lFDI);
       capabilityKey = this.#resources.canonicalHref(deviceCapabilityHref);
     } catch (error) {
       return Promise.reject(error);
@@ -72,23 +70,12 @@ export class EndDeviceEnrollment {
     lFDIs: Iterable<string>,
     options: CsipWorkOptions = {},
   ): Promise<StoredEndDevice[]> {
-    let capabilityKey: string;
+    let targets: string[];
     try {
-      capabilityKey = this.#resources.canonicalHref(deviceCapabilityHref);
-      void capabilityKey;
+      this.#resources.canonicalHref(deviceCapabilityHref);
+      targets = this.#validateTargets(lFDIs);
     } catch (error) {
       return Promise.reject(error);
-    }
-    const targets = [...lFDIs];
-    const seen = new Set<string>();
-    for (const lFDI of targets) {
-      if (!isCanonicalLfdi(lFDI)) {
-        return Promise.reject(new CsipDiscoveryError('EndDevice LFDI must be 40 lowercase hexadecimal characters'));
-      }
-      if (seen.has(lFDI)) {
-        return Promise.reject(new CsipDiscoveryError(`EndDevice reconciliation contains duplicate LFDI ${lFDI}`));
-      }
-      seen.add(lFDI);
     }
     return this.#reconcileMany(deviceCapabilityHref, targets, options).then(({ devices }) => devices);
   }
@@ -106,7 +93,7 @@ export class EndDeviceEnrollment {
     const result = await this.#reconcileMany(deviceCapabilityHref, targets, options, snapshot);
     if (!result.inventoryChanged) return { ...result, snapshot };
     const refreshed = await this.#resources.endDeviceFleet(deviceCapabilityHref);
-    const visible = new Set(refreshed.endDevices.map((device) => device.lFDI));
+    const visible = new Set(refreshed.endDevices.map((device) => tryNormalizeLfdi(device.lFDI) ?? device.lFDI));
     for (const lFDI of targets) {
       if (!visible.has(lFDI)) {
         throw new CsipDiscoveryError(`refreshed EndDevice fleet does not contain reconciled LFDI ${lFDI}`);
@@ -116,6 +103,7 @@ export class EndDeviceEnrollment {
   }
 
   async remove(lFDI: string): Promise<void> {
+    this.#validateTarget(lFDI);
     const stored = await this.#store.loadEndDevice(lFDI);
     if (!stored) return;
     await this.#store.saveEndDevice({ ...stored, eligible: false });
@@ -188,21 +176,27 @@ export class EndDeviceEnrollment {
   #index(devices: readonly { readonly lFDI: string; readonly href?: string }[]): Map<string, { href?: string }> {
     const indexed = new Map<string, { href?: string }>();
     for (const device of devices) {
-      if (indexed.has(device.lFDI)) throw new CsipDiscoveryError(`EndDeviceList contains duplicate LFDI ${device.lFDI}`);
-      indexed.set(device.lFDI, device);
+      const normalized = tryNormalizeLfdi(device.lFDI) ?? device.lFDI;
+      if (indexed.has(normalized)) throw new CsipDiscoveryError(`EndDeviceList contains duplicate LFDI ${device.lFDI}`);
+      indexed.set(normalized, device);
     }
     return indexed;
   }
 
+  #validateTarget(lFDI: string): void {
+    if (!isCanonicalLfdi(lFDI)) {
+      throw new CsipDiscoveryError('EndDevice LFDI must be 40 lowercase hexadecimal characters');
+    }
+  }
+
   #validateTargets(lFDIs: Iterable<string>): string[] {
-    const targets = [...lFDIs];
     const seen = new Set<string>();
-    for (const lFDI of targets) {
-      if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError('EndDevice LFDI must be 40 lowercase hexadecimal characters');
+    for (const lFDI of lFDIs) {
+      this.#validateTarget(lFDI);
       if (seen.has(lFDI)) throw new CsipDiscoveryError(`EndDevice reconciliation contains duplicate LFDI ${lFDI}`);
       seen.add(lFDI);
     }
-    return targets;
+    return [...seen];
   }
 
   #storedDevice(lFDI: string, href: string | undefined): StoredEndDevice {

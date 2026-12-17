@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CsipDiscoveryError,
+  deviceLfdi,
   EndDeviceEnrollment,
   MemorySessionStore,
   ResourceClient,
@@ -196,5 +198,113 @@ describe('in-band EndDevice enrollment', () => {
     });
     await expect(otherEnrollment.reconcileFleet(`${fixture.prefix}/capability`, lFDIs, { snapshot: changed.snapshot }))
       .rejects.toThrow(/different ResourceClient/i);
+  });
+
+  it('adopts uppercase EndDevice lFDI alongside an aggregator EndDevice without re-registering', async () => {
+    const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
+    const childLfdi = deviceLfdi('partner-synthetic', 'site-49');
+    let fixture!: RunningFixture;
+    let postCount = 0;
+    fixture = await startFixture(async (request, response) => {
+      if (pathOf(request) === `${fixture.prefix}/sep2/dcap`) {
+        response.end(xml('DeviceCapability', link('EndDeviceListLink', `${fixture.prefix}/sep2/edev`), ' pollRate="300"'));
+        return;
+      }
+      if (pathOf(request) === `${fixture.prefix}/sep2/edev` && request.method === 'GET') {
+        const aggregator = `<EndDevice href="${fixture.prefix}/sep2/edev/44" subscribable="0"><sFDI>100000000044</sFDI><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI>${link('RegistrationLink', `${fixture.prefix}/sep2/edev/44/rg`)}</EndDevice>`;
+        const child = `<EndDevice href="${fixture.prefix}/sep2/edev/49" subscribable="0"><sFDI>100000000049</sFDI><lFDI>${childLfdi.toUpperCase()}</lFDI>${link('FunctionSetAssignmentsListLink', `${fixture.prefix}/sep2/edev/49/fsa`)}${link('DERListLink', `${fixture.prefix}/sep2/edev/49/der`)}</EndDevice>`;
+        response.end(xml('EndDeviceList', `${aggregator}${child}`, ' all="2" results="2"'));
+        return;
+      }
+      if (pathOf(request) === `${fixture.prefix}/sep2/edev` && request.method === 'POST') {
+        postCount += 1;
+      }
+      response.writeHead(404).end();
+    });
+    fixtures.push(fixture);
+    const store = new MemorySessionStore();
+    const resources = new ResourceClient({ transport: fixture.transport, store });
+    const enrollment = new EndDeviceEnrollment({ resources, store });
+
+    const single = await enrollment.reconcile(`${fixture.prefix}/sep2/dcap`, childLfdi);
+    expect(single).toEqual({
+      lFDI: childLfdi,
+      href: `${fixture.prefix}/sep2/edev/49`,
+      eligible: true,
+    });
+
+    const fleet = await resources.endDeviceFleet(`${fixture.prefix}/sep2/dcap`);
+    const reconciled = await enrollment.reconcileFleet(`${fixture.prefix}/sep2/dcap`, [childLfdi], { snapshot: fleet });
+    expect(reconciled.inventoryChanged).toBe(false);
+    expect(reconciled.devices).toEqual([single]);
+    expect(postCount).toBe(0);
+  });
+
+  it('reconciles a newly enrolled child when refreshed EndDeviceList returns uppercase lFDI alongside aggregator', async () => {
+    const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
+    const childLfdi = deviceLfdi('partner-synthetic', 'site-50');
+    let enrolled = false;
+    let fixture!: RunningFixture;
+    fixture = await startFixture(async (request, response) => {
+      if (pathOf(request) === `${fixture.prefix}/sep2/dcap`) {
+        response.end(xml('DeviceCapability', link('EndDeviceListLink', `${fixture.prefix}/sep2/edev`), ' pollRate="300"'));
+        return;
+      }
+      if (pathOf(request) === `${fixture.prefix}/sep2/edev` && request.method === 'GET') {
+        const aggregator = `<EndDevice href="${fixture.prefix}/sep2/edev/44"><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI></EndDevice>`;
+        const child = enrolled
+          ? `<EndDevice href="${fixture.prefix}/sep2/edev/50"><lFDI>${childLfdi.toUpperCase()}</lFDI></EndDevice>`
+          : '';
+        response.end(xml('EndDeviceList', `${aggregator}${child}`, ` all="${enrolled ? 2 : 1}" results="${enrolled ? 2 : 1}"`));
+        return;
+      }
+      if (pathOf(request) === `${fixture.prefix}/sep2/edev` && request.method === 'POST') {
+        expect(parseEndDevice(await readBody(request))).toEqual({ lFDI: childLfdi });
+        enrolled = true;
+        response.writeHead(201, { location: `${fixture.prefix}/sep2/edev/50` }).end();
+        return;
+      }
+      response.writeHead(404).end();
+    });
+    fixtures.push(fixture);
+    const store = new MemorySessionStore();
+    const enrollment = new EndDeviceEnrollment({
+      resources: new ResourceClient({ transport: fixture.transport, store }),
+      store,
+    });
+
+    const result = await enrollment.reconcileFleet(`${fixture.prefix}/sep2/dcap`, [childLfdi]);
+    expect(result.inventoryChanged).toBe(true);
+    expect(result.devices).toEqual([{
+      lFDI: childLfdi,
+      href: `${fixture.prefix}/sep2/edev/50`,
+      eligible: true,
+    }]);
+  });
+
+  it('rejects case-insensitive duplicate LFDIs in EndDeviceList during enrollment', async () => {
+    let fixture!: RunningFixture;
+    fixture = await startFixture((request, response) => {
+      if (pathOf(request) === `${fixture.prefix}/capability`) {
+        response.end(xml('DeviceCapability', link('EndDeviceListLink', `${fixture.prefix}/devices`), ' pollRate="30"'));
+        return;
+      }
+      if (pathOf(request) === `${fixture.prefix}/devices`) {
+        const lower = `<EndDevice href="${fixture.prefix}/devices/1"><lFDI>${LFDI}</lFDI></EndDevice>`;
+        const upper = `<EndDevice href="${fixture.prefix}/devices/2"><lFDI>${LFDI.toUpperCase()}</lFDI></EndDevice>`;
+        response.end(xml('EndDeviceList', `${lower}${upper}`, ' all="2" results="2"'));
+        return;
+      }
+      response.writeHead(404).end();
+    });
+    fixtures.push(fixture);
+    const store = new MemorySessionStore();
+    const enrollment = new EndDeviceEnrollment({
+      resources: new ResourceClient({ transport: fixture.transport, store }),
+      store,
+    });
+
+    await expect(enrollment.reconcile(`${fixture.prefix}/capability`, LFDI))
+      .rejects.toBeInstanceOf(CsipDiscoveryError);
   });
 });

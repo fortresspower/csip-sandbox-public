@@ -533,4 +533,41 @@ describe('telemetry publication', () => {
     expect(publisher.diagnostics().pending).toBe(0);
     expect(sends).toBe(20);
   });
+
+  it('matches uppercase EndDevice and MirrorUsagePoint LFDIs during telemetry discovery', async () => {
+    const transport = new MemoryTransport();
+    const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
+    transport.getBodies.set('/graph/capability', () => `
+      <DeviceCapability xmlns="urn:ieee:std:2030.5:ns" pollRate="300">
+        <EndDeviceListLink href="/graph/devices"/><MirrorUsagePointListLink href="/graph/mups"/>
+      </DeviceCapability>`);
+    transport.getBodies.set('/graph/devices', () => `
+      <EndDeviceList xmlns="urn:ieee:std:2030.5:ns" all="2" results="2">
+        <EndDevice href="/sep2/edev/44"><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI></EndDevice>
+        <EndDevice href="/sep2/edev/49"><lFDI>${DEVICE_ALPHA.toUpperCase()}</lFDI><DERListLink href="/graph/ders/49"/></EndDevice>
+      </EndDeviceList>`);
+    transport.getBodies.set('/graph/mups', () => `
+      <MirrorUsagePointList xmlns="urn:ieee:std:2030.5:ns" all="1" results="1">
+        <MirrorUsagePoint href="/posting/49/standard"><mRID>MUP-49</mRID><postRate>300</postRate><deviceLFDI>${DEVICE_ALPHA.toUpperCase()}</deviceLFDI></MirrorUsagePoint>
+      </MirrorUsagePointList>`);
+    transport.getBodies.set('/graph/ders/49', () => `
+      <DERList xmlns="urn:ieee:std:2030.5:ns" all="1" results="1">
+        <DER href="/graph/ders/49/main"><DERStatusLink href="/posting/49/status"/></DER>
+      </DERList>`);
+
+    const publisher = new TelemetryPublisher({
+      resources: new ResourceClient({ transport, store: new MemorySessionStore() }),
+      source: { async read() { return { timestamp: 1 }; } },
+    });
+
+    const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA]));
+    expect(profiles).toEqual([{
+      lFDI: DEVICE_ALPHA,
+      intervalSeconds: 300,
+      rateClamped: false,
+      standardMupHref: '/posting/49/standard',
+      standardMupMrid: 'MUP-49',
+      derStatusHref: '/posting/49/status',
+    }]);
+  });
 });

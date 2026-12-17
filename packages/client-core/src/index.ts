@@ -1,4 +1,4 @@
-export * from './identity.js';
+export { aggregatorLfdiFromCertificate, certificateExpiresAt, deviceLfdi, isCanonicalLfdi } from './identity.js';
 export * from './transport.js';
 export * from './types.js';
 export * from './concurrency.js';

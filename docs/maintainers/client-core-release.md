@@ -86,3 +86,10 @@ After merging the versioned source, follow [Build and prove the release](#build-
 from the clean merged commit. Run `npm run test:client-core-scale` to record
 the scale report alongside the generated tarball, manifest and checksums. Distribute those
 artifacts with the merged source provenance; do not relabel or replace a 0.4.1 artifact.
+
+## 0.6.0 release note
+
+Adds `aggregatorLfdi` to `CsipTransport`, `ResourceClient`, and `AssignmentDiscoveryOptions`.
+`createCsipTransport` derives it from `tls.certificate` when available. See
+[Device identity and assignments](../partner/conformance-profile.md#device-identity-and-assignments)
+for server LFDI matching and aggregator handling.

@@ -5,6 +5,7 @@ import {
   certificateExpiresAt,
   deviceLfdi,
   isCanonicalLfdi,
+  tryNormalizeLfdi,
 } from '../src/identity.js';
 import { makeTestPki, type TestPki } from './test-certificates.js';
 
@@ -31,6 +32,10 @@ describe('connection identity', () => {
     expect(deviceLfdi('partner-a', 'site-42', 'v2')).toBe('6747a10cd8af6625fe4a2cd5489e9bd50d7e4244');
     expect(isCanonicalLfdi(deviceLfdi('partner-a', 'site-42'))).toBe(true);
     expect(isCanonicalLfdi('ABCDEF0123456789ABCDEF0123456789ABCDEF01')).toBe(false);
+    expect(tryNormalizeLfdi('AbCdEf0123456789abcdef0123456789ABCDEF01')).toBe(
+      'abcdef0123456789abcdef0123456789abcdef01',
+    );
+    expect(tryNormalizeLfdi('not-an-lfdi')).toBeUndefined();
   });
 
   it('rejects ambiguous identity components', () => {
