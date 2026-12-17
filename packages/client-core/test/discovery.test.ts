@@ -332,7 +332,7 @@ describe('assignment discovery', () => {
         return;
       }
       if (path === `${fixture.prefix}/sep2/edev/49/fsa`) {
-        const item = `<FunctionSetAssignments href="${fixture.prefix}/sep2/edev/49/fsa/25"><mRID>041ADCCF9C0E41C1AB6CA2F116B176AA</mRID>${link('DERProgramListLink', `${fixture.prefix}/sep2/edev/49/fsa/25/derp`)}</FunctionSetAssignments>`;
+        const item = `<FunctionSetAssignments href="${fixture.prefix}/sep2/edev/49/fsa/25"><mRID>00000000000000000000000000000025</mRID>${link('DERProgramListLink', `${fixture.prefix}/sep2/edev/49/fsa/25/derp`)}</FunctionSetAssignments>`;
         send(response, xml('FunctionSetAssignmentsList', item, ' all="1" results="1"'), 1);
         return;
       }
@@ -365,7 +365,7 @@ describe('assignment discovery', () => {
           href: `${fixture.prefix}/sep2/edev/49/derp/1`,
           primacy: 1,
           controlListHref: `${fixture.prefix}/sep2/edev/49/derp/1/derc`,
-          functionSetAssignmentMrid: '041ADCCF9C0E41C1AB6CA2F116B176AA',
+          functionSetAssignmentMrid: '00000000000000000000000000000025',
           functionSetAssignmentHref: `${fixture.prefix}/sep2/edev/49/fsa/25`,
         }],
       }],
