@@ -1,13 +1,19 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import * as https from 'node:https';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  aggregatorLfdiFromCertificate,
   AssignmentDiscovery,
+  createCsipTransport,
   CsipDiscoveryError,
+  deviceLfdi,
   MemorySessionStore,
   ResourceClient,
   type AssignmentSnapshot,
 } from '../src/index.js';
 import { link, startFixture, xml, type RunningFixture } from './fixture-server.js';
+import { makeTestPki } from './test-certificates.js';
 
 const DEVICE_ALPHA = '1111111111111111111111111111111111111111';
 const DEVICE_BETA = '2222222222222222222222222222222222222222';
@@ -301,5 +307,189 @@ describe('assignment discovery', () => {
     expect(maxActiveNestedReads).toBe(2);
     expect([...nestedReads.values()].every((count) => count === 1)).toBe(true);
     expect(nestedReads.size).toBe(4);
+  });
+
+  it('recognises an uppercase aggregator EndDevice alongside a child EndDevice and selects the child', async () => {
+    const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
+    const childLfdi = deviceLfdi('partner-synthetic', 'site-49');
+    let fixture!: RunningFixture;
+    let readAggregatorFsa = false;
+    fixture = await startFixture((request, response) => {
+      const path = new URL(request.url ?? '/', 'http://fixture').pathname;
+      if (path === `${fixture.prefix}/sep2/dcap`) {
+        send(response, xml('DeviceCapability', link('EndDeviceListLink', `${fixture.prefix}/sep2/edev`), ' pollRate="300"'), 1);
+        return;
+      }
+      if (path === `${fixture.prefix}/sep2/edev`) {
+        const aggregator = `<EndDevice href="${fixture.prefix}/sep2/edev/44" subscribable="0"><sFDI>100000000044</sFDI><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI>${link('RegistrationLink', `${fixture.prefix}/sep2/edev/44/rg`)}${link('FunctionSetAssignmentsListLink', `${fixture.prefix}/sep2/edev/44/fsa`)}</EndDevice>`;
+        const child = `<EndDevice href="${fixture.prefix}/sep2/edev/49" subscribable="0"><sFDI>100000000049</sFDI><lFDI>${childLfdi.toUpperCase()}</lFDI>${link('FunctionSetAssignmentsListLink', `${fixture.prefix}/sep2/edev/49/fsa`)}${link('DERListLink', `${fixture.prefix}/sep2/edev/49/der`)}</EndDevice>`;
+        send(response, xml('EndDeviceList', `${aggregator}${child}`, ' all="2" results="2"'), 1);
+        return;
+      }
+      if (path === `${fixture.prefix}/sep2/edev/44/fsa`) {
+        readAggregatorFsa = true;
+        response.writeHead(404).end();
+        return;
+      }
+      if (path === `${fixture.prefix}/sep2/edev/49/fsa`) {
+        const item = `<FunctionSetAssignments href="${fixture.prefix}/sep2/edev/49/fsa/25"><mRID>041ADCCF9C0E41C1AB6CA2F116B176AA</mRID>${link('DERProgramListLink', `${fixture.prefix}/sep2/edev/49/fsa/25/derp`)}</FunctionSetAssignments>`;
+        send(response, xml('FunctionSetAssignmentsList', item, ' all="1" results="1"'), 1);
+        return;
+      }
+      if (path === `${fixture.prefix}/sep2/edev/49/fsa/25/derp`) {
+        const item = `<DERProgram href="${fixture.prefix}/sep2/edev/49/derp/1"><mRID>synthetic-program</mRID><primacy>1</primacy>${link('DERControlListLink', `${fixture.prefix}/sep2/edev/49/derp/1/derc`)}</DERProgram>`;
+        send(response, xml('DERProgramList', item, ' all="1" results="1"'), 1);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+    fixtures.push(fixture);
+
+    const store = new MemorySessionStore();
+    const resources = new ResourceClient({ transport: fixture.transport, store });
+    const discovery = new AssignmentDiscovery({
+      resources,
+      store,
+      aggregatorLfdi: aggregatorLfdi.toUpperCase(),
+    });
+
+    const snapshot = await discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi.toUpperCase()]));
+    expect(readAggregatorFsa).toBe(false);
+    expect(snapshot).toEqual({
+      valid: true,
+      devices: [{
+        lFDI: childLfdi,
+        href: `${fixture.prefix}/sep2/edev/49`,
+        programs: [{
+          mRID: 'synthetic-program',
+          href: `${fixture.prefix}/sep2/edev/49/derp/1`,
+          primacy: 1,
+          controlListHref: `${fixture.prefix}/sep2/edev/49/derp/1/derc`,
+          functionSetAssignmentMrid: '041ADCCF9C0E41C1AB6CA2F116B176AA',
+          functionSetAssignmentHref: `${fixture.prefix}/sep2/edev/49/fsa/25`,
+        }],
+      }],
+    });
+
+    const withoutAggregator = new AssignmentDiscovery({ resources, store });
+    await expect(withoutAggregator.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi])))
+      .rejects.toBeInstanceOf(CsipDiscoveryError);
+  });
+
+  it('derives the aggregator LFDI from the transport client certificate automatically', async () => {
+    const pki = makeTestPki();
+    const serverCert = pki.root.issue('partner-server', 'server');
+    const clientCert = pki.root.issue('aggregator-client', 'client');
+    const aggregatorLfdi = aggregatorLfdiFromCertificate(clientCert.certificate);
+    const childLfdi = deviceLfdi('partner-synthetic', 'site-49');
+
+    const server = https.createServer({
+      cert: serverCert.certificate,
+      key: serverCert.privateKey,
+      ca: pki.root.certificate,
+      requestCert: true,
+      rejectUnauthorized: true,
+    }, (request, response) => {
+      const path = new URL(request.url ?? '/', 'https://localhost').pathname;
+      if (path === '/sep2/dcap') {
+        send(response, xml('DeviceCapability', link('EndDeviceListLink', '/sep2/edev'), ' pollRate="300"'), 1);
+        return;
+      }
+      if (path === '/sep2/edev') {
+        const aggregator = `<EndDevice href="/sep2/edev/44"><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI>${link('RegistrationLink', '/sep2/edev/44/rg')}</EndDevice>`;
+        const child = `<EndDevice href="/sep2/edev/49"><lFDI>${childLfdi.toUpperCase()}</lFDI>${link('FunctionSetAssignmentsListLink', '/sep2/edev/49/fsa')}</EndDevice>`;
+        send(response, xml('EndDeviceList', `${aggregator}${child}`, ' all="2" results="2"'), 1);
+        return;
+      }
+      if (path === '/sep2/edev/49/fsa') {
+        send(response, xml('FunctionSetAssignmentsList', '', ' all="0" results="0"'), 1);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolve();
+        });
+      });
+      const port = (server.address() as AddressInfo).port;
+      const transport = createCsipTransport({
+        baseUrl: `https://localhost:${port}`,
+        environment: 'local-test',
+        tls: {
+          certificate: clientCert.certificate,
+          privateKey: clientCert.privateKey,
+          certificateAuthorities: [pki.root.certificate],
+        },
+        resolveDns: async () => ['127.0.0.1'],
+        timeoutMs: 1_000,
+      });
+      try {
+        expect(transport.aggregatorLfdi).toBe(aggregatorLfdi);
+        const store = new MemorySessionStore();
+        const discovery = new AssignmentDiscovery({
+          resources: new ResourceClient({ transport, store }),
+          store,
+        });
+        const snapshot = await discovery.reconcile('/sep2/dcap', new Set([childLfdi]));
+        expect(snapshot).toEqual({
+          valid: true,
+          devices: [{
+            lFDI: childLfdi,
+            href: '/sep2/edev/49',
+            programs: [],
+          }],
+        });
+      } finally {
+        transport.close();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+      pki.cleanup();
+    }
+  });
+
+  it('still rejects unknown or case-insensitive duplicate LFDIs when aggregator LFDI is configured', async () => {
+    const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
+    const childLfdi = deviceLfdi('partner-synthetic', 'site-49');
+    let mode: 'unknown' | 'dup-child' | 'dup-agg' = 'unknown';
+    let fixture!: RunningFixture;
+    fixture = await startFixture((request, response) => {
+      const path = new URL(request.url ?? '/', 'http://fixture').pathname;
+      if (path === `${fixture.prefix}/sep2/dcap`) {
+        send(response, xml('DeviceCapability', link('EndDeviceListLink', `${fixture.prefix}/sep2/edev`), ' pollRate="300"'), 1);
+        return;
+      }
+      if (path === `${fixture.prefix}/sep2/edev`) {
+        const aggregator = `<EndDevice href="${fixture.prefix}/sep2/edev/44"><lFDI>${aggregatorLfdi.toUpperCase()}</lFDI></EndDevice>`;
+        const child = `<EndDevice href="${fixture.prefix}/sep2/edev/49"><lFDI>${childLfdi.toUpperCase()}</lFDI></EndDevice>`;
+        const extra = mode === 'unknown'
+          ? `<EndDevice href="${fixture.prefix}/sep2/edev/99"><lFDI>9999999999999999999999999999999999999999</lFDI></EndDevice>`
+          : mode === 'dup-child'
+            ? `<EndDevice href="${fixture.prefix}/sep2/edev/50"><lFDI>${childLfdi}</lFDI></EndDevice>`
+            : `<EndDevice href="${fixture.prefix}/sep2/edev/45"><lFDI>${aggregatorLfdi}</lFDI></EndDevice>`;
+        send(response, xml('EndDeviceList', `${aggregator}${child}${extra}`, ' all="3" results="3"'), 1);
+        return;
+      }
+      response.writeHead(404).end();
+    });
+    fixtures.push(fixture);
+
+    const store = new MemorySessionStore();
+    const discovery = new AssignmentDiscovery({
+      resources: new ResourceClient({ transport: fixture.transport, store }),
+      store,
+      aggregatorLfdi,
+    });
+
+    for (const nextMode of ['unknown', 'dup-child', 'dup-agg'] as const) {
+      mode = nextMode;
+      await expect(discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi])))
+        .rejects.toBeInstanceOf(CsipDiscoveryError);
+    }
   });
 });

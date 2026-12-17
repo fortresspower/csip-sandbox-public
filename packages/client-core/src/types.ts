@@ -45,6 +45,8 @@ export interface CsipRequestOptions {
 
 export interface CsipTransport {
   readonly origin: string;
+  /** Canonical lowercase aggregator LFDI derived from the client TLS certificate, when configured. */
+  readonly aggregatorLfdi?: string;
   request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', href: string, options?: CsipRequestOptions): Promise<CsipResponse>;
   get(href: string): Promise<CsipResponse>;
   post(href: string, body: string): Promise<CsipResponse>;

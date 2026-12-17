@@ -2,7 +2,7 @@ import {
   Uom,
 } from '@fortress-csip/protocol';
 import { CsipError } from './types.js';
-import { isCanonicalLfdi } from './identity.js';
+import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
 import type {
   TelemetryProfile,
@@ -129,7 +129,8 @@ export class TelemetryPublisher {
     const usagePoints = await this.#resources.mirrorUsagePoints(capability.MirrorUsagePointListLink);
     const devicesByLfdi = new Map<string, (typeof endDevices)[number] | null>();
     for (const device of endDevices) {
-      devicesByLfdi.set(device.lFDI, devicesByLfdi.has(device.lFDI) ? null : device);
+      const lFDI = tryNormalizeLfdi(device.lFDI) ?? device.lFDI;
+      devicesByLfdi.set(lFDI, devicesByLfdi.has(lFDI) ? null : device);
     }
     interface UsagePointRoute {
       href?: string;
@@ -144,7 +145,8 @@ export class TelemetryPublisher {
     }
     const usagePointsByLfdi = new Map<string, UsagePointRoutes>();
     for (const usagePoint of usagePoints) {
-      const routes = usagePointsByLfdi.get(usagePoint.deviceLFDI) ?? {};
+      const deviceLfdi = tryNormalizeLfdi(usagePoint.deviceLFDI) ?? usagePoint.deviceLFDI;
+      const routes = usagePointsByLfdi.get(deviceLfdi) ?? {};
       const route: UsagePointRoute = {
         ...(usagePoint.href ? { href: usagePoint.href } : {}),
         mRID: usagePoint.mRID,
@@ -155,7 +157,7 @@ export class TelemetryPublisher {
         else routes.extension = route;
       } else if (routes.standard) routes.standardAmbiguous = true;
       else routes.standard = route;
-      usagePointsByLfdi.set(usagePoint.deviceLFDI, routes);
+      usagePointsByLfdi.set(deviceLfdi, routes);
     }
     usagePoints.length = 0;
     const derReads = new Map<string, Promise<Awaited<ReturnType<ResourceClient['ders']>>>>();

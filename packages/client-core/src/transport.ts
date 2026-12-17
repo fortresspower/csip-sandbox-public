@@ -3,6 +3,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import type { LookupAddress } from 'node:dns';
+import { aggregatorLfdiFromCertificate } from './identity.js';
 import {
   CsipAuthenticationError,
   CsipAuthorizationError,
@@ -221,6 +222,14 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
 
   const resolver = options.resolveDns ?? defaultResolver;
   const httpsAgent = baseUrl.protocol === 'https:' ? buildHttpsAgent(options.tls!) : undefined;
+  let aggregatorLfdi: string | undefined;
+  if (options.tls?.certificate && options.tls.certificate.byteLength > 0) {
+    try {
+      aggregatorLfdi = aggregatorLfdiFromCertificate(options.tls.certificate);
+    } catch {
+      // Placeholder non-X.509 bytes in unit tests leave aggregatorLfdi unset.
+    }
+  }
   const origin = baseUrl.origin;
   const basePath = baseUrl.pathname.replace(/\/+$/, '');
   let retryableFailures = 0;
@@ -393,6 +402,7 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
 
   return {
     origin,
+    ...(aggregatorLfdi !== undefined ? { aggregatorLfdi } : {}),
     request,
     get: (href) => request('GET', href),
     post: (href, body) => request('POST', href, { body }),

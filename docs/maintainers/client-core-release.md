@@ -86,3 +86,13 @@ After merging the versioned source, follow [Build and prove the release](#build-
 from the clean merged commit. Run `npm run test:client-core-scale` to record
 the scale report alongside the generated tarball, manifest and checksums. Distribute those
 artifacts with the merged source provenance; do not relabel or replace a 0.4.1 artifact.
+
+## 0.5.1 release note
+
+Normalizes hexadecimal LFDI comparisons case-insensitively to canonical lowercase form in
+`AssignmentDiscovery` and `EndDeviceEnrollment` (as well as `TelemetryPublisher` discovery),
+and recognises the aggregator's own `EndDevice` (matching the client certificate's derived
+LFDI) in `EndDeviceList` during `AssignmentDiscovery` so child devices are selected instead
+of failing. `CsipTransport`, `ResourceClient`, and `AssignmentDiscoveryOptions` expose an
+optional `aggregatorLfdi`, derived automatically from `tls.certificate` by
+`createCsipTransport`.

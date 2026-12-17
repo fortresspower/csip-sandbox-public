@@ -95,6 +95,10 @@ export class ResourceClient {
     }
   }
 
+  get aggregatorLfdi(): string | undefined {
+    return this.#transport.aggregatorLfdi;
+  }
+
   canonicalHref(href: string): string {
     let target: URL;
     try {
