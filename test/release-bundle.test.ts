@@ -38,10 +38,10 @@ describe('client-core release bundle', () => {
 
     expect(a).toEqual(b);
     expect(a.sourceCommit).toBe(SOURCE_COMMIT);
-    expect(a.package).toEqual({ name: '@fortress-csip/client-core', version: '0.6.0' });
+    expect(a.package).toEqual({ name: '@fortress-csip/client-core', version: '0.6.1' });
     expect(a.protocolRuntime).toEqual(expect.objectContaining({
       name: '@fortress-csip/protocol',
-      version: '0.1.0',
+      version: '0.1.1',
       entry: 'vendor/protocol.js',
       sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
     }));

@@ -93,3 +93,8 @@ Adds `aggregatorLfdi` to `CsipTransport`, `ResourceClient`, and `AssignmentDisco
 `createCsipTransport` derives it from `tls.certificate` when available. See
 [Device identity and assignments](../partner/conformance-profile.md#device-identity-and-assignments)
 for server LFDI matching and aggregator handling.
+
+## 0.6.1 release note
+
+Updates the bundled `fast-xml-parser` runtime dependency to `5.12.1` to address
+GHSA-474x-hrwr-fgx4 and GHSA-7cfw-w2rf-f3jc. No public API or behavioral changes.
