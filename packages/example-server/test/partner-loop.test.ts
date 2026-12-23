@@ -421,6 +421,7 @@ async function listen(app: ReturnType<typeof makePartnerApp>['app']): Promise<Se
   servers.push(server);
   return server;
 }
+
 describe('assigned grid settings', () => {
   async function setup() {
     let clock = 1_000;
@@ -443,7 +444,7 @@ describe('assigned grid settings', () => {
     });
     const store = new MemorySessionStore();
     const resources = new ResourceClient({ transport, store });
-    const discovery = new AssignmentDiscovery({ resources, store });
+    const discovery = new AssignmentDiscovery({ resources, store, now });
     const discover = () => discovery.reconcile('/sep2/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]));
     const program = async () => (await discover()).devices.find(d => d.lFDI === DEVICE_ALPHA)!.programs[0];
     const session = new CsipSession({
@@ -454,12 +455,14 @@ describe('assigned grid settings', () => {
         async updateLifecycle() {},
       },
     });
-    return { admin, domain, device, resources, session, discover, program, persistence, transport,
-      advance(seconds: number) { clock += seconds; } };
+    return {
+      admin, domain, device, resources, session, discover, program, persistence, transport,
+      advance(seconds: number) { clock += seconds; },
+    };
   }
 
   const curve = (mRID: string, y: number) => JSON.stringify({
-    mRID, xMultiplier: -1, yMultiplier: 0, yRefType: 1,
+    mRID, xMultiplier: -1, yMultiplier: 0, yRefType: 1, openLoopTms: 5,
     CurveData: [{ xvalue: 920, yvalue: 30 }, { xvalue: 1080, yvalue: y }],
   });
 
@@ -478,26 +481,31 @@ describe('assigned grid settings', () => {
       expect((await resources.derControls(controlListHref)).items).toEqual([]);
 
       await admin('control', 'publish', '--mrid', 'AA02', '--start', '1010', '--duration', '60', flag, curve('BB02', 10));
-      expect((await resources.derControls(controlListHref)).items[0].EventStatus.currentStatus).toBe(0);
+      const [scheduled] = (await resources.derControls(controlListHref)).items;
+      expect(scheduled).toMatchObject({ responseRequired: '07', EventStatus: { currentStatus: 0, dateTime: 1000 } });
       advance(10);
+      expect((await transport.get(scheduled.href!)).body).toContain('<currentStatus>1</currentStatus>');
       const { delivered } = await session.runOnce(await discover());
       expect(delivered).toMatchObject([{ assignedLFDIs: [DEVICE_ALPHA], wireMrid: 'AA02', eventStatus: 1 }]);
       const eventHref = delivered[0].control[mode]!;
       expect(eventHref).not.toBe(href);
       expect(await resources.derCurve(eventHref)).toMatchObject({ ...JSON.parse(curve('BB02', 10)), curveType });
+      const other = makePartnerApp({ persistence, resolveConnection: () => 'other' });
+      await other.domain.createConnection('other', 'b'.repeat(40));
+      const unauthenticated = makePartnerApp({ persistence, resolveConnection: () => undefined });
+      for (const path of [defaultControlHref!, href, eventHref, scheduled.href!]) {
+        expect((await request(unauthenticated.app).get(path)).status).toBe(401);
+        expect((await request(other.app).get(path)).status).toBe(404);
+      }
       await session.recordOutcome(delivered[0].internalEventId, 'started');
       advance(60);
       await session.recordOutcome(delivered[0].internalEventId, 'completed');
       expect(await session.flushResponses()).toEqual({ sent: 2, failed: 0 });
       expect((await resources.derControls(controlListHref)).items).toEqual([]);
+      await expect(resources.derCurve(eventHref)).rejects.toMatchObject({ status: 404 });
       expect(await resources.defaultDerControl((await program()).defaultControlHref!)).toEqual(initial);
       expect((await resources.derCurve(href)).mRID).toBe('BB01');
 
-      const other = makePartnerApp({ persistence, resolveConnection: () => 'other' });
-      await other.domain.createConnection('other', 'b'.repeat(40));
-      for (const path of [defaultControlHref!, href, eventHref]) {
-        expect((await request(other.app).get(path)).status).toBe(404);
-      }
       await admin('default', 'withdraw');
       expect((await program()).defaultControlHref).toBeUndefined();
       await expect(resources.defaultDerControl(defaultControlHref!)).rejects.toMatchObject({ status: 404 });
@@ -512,16 +520,20 @@ describe('assigned grid settings', () => {
     try {
       const pf = { displacement: 950, multiplier: -3, excitation: false };
       await admin('default', 'publish', '--mrid', 'AA01', '--fixed-pf', JSON.stringify(pf));
+      const { controlListHref, defaultControlHref } = await program();
+      const initial = await resources.defaultDerControl(defaultControlHref!);
+      expect(initial.DERControlBase).toEqual({ opModFixedPFInjectW: pf });
       await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', '--fixed-pf', JSON.stringify({ ...pf, excitation: true }));
       const snapshot = await discover();
       const { delivered } = await session.runOnce(snapshot);
       expect(delivered[0].control).toEqual({ opModFixedPFInjectW: { ...pf, excitation: true } });
       await admin('control', 'cancel', '--mrid', 'AA02');
-      const { controlListHref, defaultControlHref } = await program();
       expect((await resources.derControls(controlListHref)).items).toMatchObject([{ mRID: 'AA02', EventStatus: { currentStatus: 2 } }]);
       expect((await session.runOnce(snapshot)).lifecycleUpdates).toMatchObject([{ wireMrid: 'AA02', kind: 'cancelled' }]);
       expect((await session.runOnce(snapshot)).lifecycleUpdates).toEqual([]);
-      expect((await resources.defaultDerControl(defaultControlHref!)).DERControlBase).toEqual({ opModFixedPFInjectW: pf });
+      expect(await resources.defaultDerControl(defaultControlHref!)).toEqual(initial);
+      await admin('default', 'withdraw');
+      expect((await program()).defaultControlHref).toBeUndefined();
     } finally {
       transport.close();
     }
@@ -534,6 +546,9 @@ describe('assigned grid settings', () => {
       await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', '--fixed-w', '0');
       const { controlListHref } = await program();
       expect((await discover()).devices.find(d => d.lFDI === DEVICE_BETA)?.programs).toEqual([]);
+      await expect(admin('program', 'remove')).rejects.toThrow(/assignment/);
+      const other = await domain.device('test', DEVICE_BETA);
+      await expect(admin('assignment', 'remove', '--device-token', other!.token)).rejects.toThrow(/not assigned/);
       await admin('assignment', 'remove', '--device-token', device.token);
       expect((await discover()).devices.map(d => d.programs)).toEqual([[], []]);
       await admin('program', 'remove');
@@ -545,4 +560,3 @@ describe('assigned grid settings', () => {
     }
   });
 });
-

@@ -33,10 +33,33 @@ export interface DERProgram {
   mRID: string;
   primacy: number;
   DERControlListLink?: string;
+  DefaultDERControlLink?: string;
 }
 
-/** v1 control modes only — connect/disconnect, max active power limit, fixed W setpoint. */
+export interface DERCurve {
+  href?: string;
+  mRID: string;
+  creationTime: number;
+  CurveData: Array<{ xvalue: number; yvalue: number }>;
+  curveType: number;
+  autonomousVRefEnable?: boolean;
+  autonomousVRefTimeConstant?: number;
+  openLoopTms?: number;
+  xMultiplier: number;
+  yMultiplier: number;
+  yRefType: number;
+}
+
+export interface DefaultDERControl {
+  href?: string;
+  mRID: string;
+  DERControlBase: DERControlBase;
+}
+
 export interface DERControlBase {
+  opModFixedPFInjectW?: { displacement: number; excitation: boolean; multiplier: number };
+  opModVoltVar?: string;
+  opModVoltWatt?: string;
   opModConnect?: boolean;   // BASIC-009
   opModMaxLimW?: number;    // BASIC-010, watts ceiling
   opModFixedW?: number;     // BASIC-013/014, signed watts setpoint (+ charge / - discharge)

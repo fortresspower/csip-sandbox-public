@@ -57,6 +57,39 @@ for (const [name, factory] of [
       ]));
     });
 
+    it('loads legacy watts alongside durable grid settings and preserves cancellation across restarts', async () => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      await domain.createProgram('test', 'grid', 'AA00');
+      const scope = { connectionId: 'test', programId: 'grid' };
+      const timing = { start: 100, duration: 60 };
+      await pair.first.put({
+        ...scope, ...timing, recordType: 'control', id: 'old', mRID: 'old', opModFixedW: -500,
+        currentStatus: 1, creationTime: 100, createdAt: 100, updatedAt: 100, responseRequired: '03',
+      });
+      const curve = {
+        mRID: 'BB01', xMultiplier: -2, yMultiplier: -2, yRefType: 2, openLoopTms: 10,
+        autonomousVRefEnable: false, autonomousVRefTimeConstant: 0,
+        CurveData: [{ xvalue: 9200, yvalue: 3000 }, { xvalue: 10700, yvalue: -3000 }],
+      };
+      await domain.publishDefault({ ...scope, mRID: 'AA01', opModVoltVar: curve });
+      const event = { ...scope, ...timing, mRID: 'AA02', opModVoltVar: { ...curve, mRID: 'BB02' } };
+      const original = await domain.publishControl(event);
+      await expect(domain.publishControl(event)).rejects.toThrow(/immutable/);
+      await expect(domain.cancelControl('test', 'other', 'AA02')).rejects.toThrow(/not found/);
+      await domain.cancelControl('test', 'grid', 'AA02');
+      const restarted = new PartnerDomain({ persistence: pair.restart(), now });
+      expect((await restarted.programs('test'))[0].defaultControl?.curve).toMatchObject({ ...curve, curveType: 11 });
+      expect(await restarted.publishedControls('test', 'grid')).toEqual(expect.arrayContaining([
+        expect.objectContaining({ mRID: 'old', opModFixedW: -500 }),
+        expect.objectContaining({ ...original, currentStatus: 2, completedAt: 100 }),
+      ]));
+      await restarted.withdrawDefault('test', 'grid');
+      expect((await domain.programs('test'))[0].defaultControl).toBeUndefined();
+    });
+
     it('makes EndDevice registration idempotent and keeps partner records isolated', async () => {
       const pair = factory(() => 1_000);
       const domain = new PartnerDomain({ persistence: pair.first, now: () => 1_000 });

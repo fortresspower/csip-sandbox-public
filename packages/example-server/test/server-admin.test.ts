@@ -60,6 +60,43 @@ describe('server-admin command layer', () => {
     ])).rejects.toThrow(/-5000\.\.5000/i);
   });
 
+  it('prints help and rejects mixed, unsupported or malformed settings before writing', async () => {
+    const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence() });
+    await domain.createConnection('test', AGGREGATOR);
+    await domain.createProgram('test', 'grid', 'AA00');
+    const help: unknown[] = [];
+    await runAdminCommand(domain, ['--help'], value => help.push(value));
+    for (const flag of ['--volt-var', '--fixed-pf', '--volt-watt', 'control cancel', 'default withdraw']) {
+      expect(help[0]).toContain(flag);
+    }
+    const publish = (resource: string, ...flags: string[]) => runAdminCommand(domain, [
+      resource, 'publish', '--connection', 'test', '--program', 'grid', '--mrid', 'AA01', ...flags,
+    ]);
+    const pf = { displacement: 950, multiplier: -3, excitation: false };
+    await expect(publish('control')).rejects.toThrow(/exactly one/);
+    await expect(publish('control', '--fixed-w', '0', '--fixed-pf', JSON.stringify(pf))).rejects.toThrow(/exactly one/);
+    await expect(publish('default', '--fixed-w', '0')).rejects.toThrow(/unexpected option/);
+    await expect(publish('default', '--fixed-pf', '{')).rejects.toThrow(/JSON/);
+    await expect(publish('default', '--fixed-pf', JSON.stringify({ ...pf, excitation: 'false' }))).rejects.toThrow(/excitation/);
+    await expect(publish('control', '--fixed-pf', JSON.stringify({ ...pf, multiplier: -2 }))).rejects.toThrow(/displacement/);
+    const point = { xvalue: 100, yvalue: 10 };
+    const curve = { mRID: 'BB01', xMultiplier: 0, yMultiplier: 0, yRefType: 1, CurveData: [point] };
+    const invalid = (changes: object) => publish('default', '--volt-watt', JSON.stringify({ ...curve, ...changes }));
+    await expect(invalid({ href: '/external' })).rejects.toThrow(/href/);
+    await expect(invalid({ curveType: 11 })).rejects.toThrow(/curveType/);
+    await expect(invalid({ yRefType: 2 })).rejects.toThrow(/yRefType/);
+    await expect(invalid({ xMultiplier: -10 })).rejects.toThrow(/xMultiplier/);
+    await expect(invalid({ CurveData: [] })).rejects.toThrow(/CurveData/);
+    await expect(invalid({ CurveData: [point, point] })).rejects.toThrow(/increase/);
+    await expect(invalid({ CurveData: [{ ...point, yvalue: -1 }] })).rejects.toThrow(/yvalue/);
+    await expect(domain.publishControl({
+      connectionId: 'test', programId: 'grid', mRID: 'AA01', start: 100, duration: 60,
+      opModFixedW: 0, opModVoltVar: curve,
+    })).rejects.toThrow(/exactly one/);
+    expect(await domain.controls('test')).toEqual([]);
+    expect((await domain.programs('test'))[0].defaultControl).toBeUndefined();
+  });
+
   it('rejects controls and primacy values outside the Fortress interoperability profile', async () => {
     const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence(), now: () => 1_000 });
     await domain.createConnection('partner-a', AGGREGATOR);
@@ -69,7 +106,7 @@ describe('server-admin command layer', () => {
     await expect(runAdminCommand(domain, [
       'control', 'publish', '--connection', 'partner-a', '--program', 'dispatch', '--mrid', 'unsupported',
       '--fixed-w', '-1000', '--connect', 'false',
-    ])).rejects.toThrow(/only --fixed-w/i);
+    ])).rejects.toThrow(/unexpected option --connect/i);
     await expect(domain.publishControl({
       connectionId: 'partner-a',
       programId: 'dispatch',

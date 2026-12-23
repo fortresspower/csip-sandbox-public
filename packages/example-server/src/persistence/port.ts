@@ -1,4 +1,4 @@
-import type { MirrorMeterReadingDefinition, Reading } from '@fortress-csip/protocol';
+import type { DERControlBase, DERCurve, MirrorMeterReadingDefinition, Reading } from '@fortress-csip/protocol';
 
 export type RecordType =
   | 'connection'
@@ -45,14 +45,20 @@ export interface AssignmentRecord extends PersistedRecord {
   targetLfdi: string;
 }
 
+export interface StoredSetting {
+  opModFixedPFInjectW?: DERControlBase['opModFixedPFInjectW'];
+  curve?: DERCurve & { token: string };
+}
+
 export interface ProgramRecord extends PersistedRecord {
+  defaultControl?: StoredSetting & { mRID: string };
   recordType: 'program';
   mRID: string;
   token: string;
   primacy: number;
 }
 
-export interface ControlRecord extends PersistedRecord {
+export interface ControlRecord extends PersistedRecord, StoredSetting {
   recordType: 'control';
   programId: string;
   mRID: string;

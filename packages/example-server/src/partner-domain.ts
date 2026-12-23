@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { MirrorMeterReading, MirrorUsagePoint } from '@fortress-csip/protocol';
+import { checkedSetting, checkGridMrid, type EventSetting, type GridSetting } from './grid-settings.js';
 import type {
   AssignmentRecord,
   ConnectionIdentityRecord,
@@ -15,15 +16,18 @@ import type {
 } from './persistence/port.js';
 import { DEFAULT_RETENTION as DEFAULT_RETENTION_VALUE } from './persistence/port.js';
 
-export interface PublishControlInput {
+interface ControlIdentity {
   connectionId: string;
   programId: string;
   mRID: string;
+}
+
+export type PublishDefaultInput = ControlIdentity & GridSetting;
+export type PublishControlInput = ControlIdentity & EventSetting & {
   start: number;
   duration: number;
   responseRequired?: string;
-  opModFixedW: number;
-}
+};
 
 export type RecordExchangeInput = Omit<ExchangeRecord, 'id' | 'createdAt' | 'updatedAt' | 'expiresAt'> & {
   id?: string;
@@ -199,39 +203,65 @@ export class PartnerDomain {
     });
   }
 
+  async removeAssignment(connectionId: string, programId: string, targetLfdi: string): Promise<void> {
+    const assignment = await this.#persistence.get<AssignmentRecord>(connectionId, 'assignment', programId);
+    if (!assignment || assignment.targetLfdi !== targetLfdi) throw new Error('program is not assigned to this device');
+    await this.#persistence.delete(connectionId, 'assignment', programId);
+  }
+
+  async removeProgram(connectionId: string, programId: string): Promise<void> {
+    await this.#requireProgram(connectionId, programId);
+    if (await this.#persistence.get(connectionId, 'assignment', programId)) {
+      throw new Error('remove the assignment before removing the program');
+    }
+    for (const control of await this.controls(connectionId, programId)) {
+      await this.#persistence.delete(connectionId, 'control', control.id);
+    }
+    await this.#persistence.delete(connectionId, 'program', programId);
+  }
+
+  async publishDefault(input: PublishDefaultInput): Promise<void> {
+    const { connectionId, programId, mRID, ...setting } = input;
+    checkGridMrid(mRID, 'default mRID');
+    const now = this.#now();
+    const defaultControl = { mRID, ...checkedSetting(setting, now, false) };
+    const program = await this.#requireProgram(connectionId, programId);
+    await this.#persistence.put({ ...program, defaultControl, updatedAt: now });
+  }
+
+  async withdrawDefault(connectionId: string, programId: string): Promise<void> {
+    const { defaultControl, ...program } = await this.#requireProgram(connectionId, programId);
+    if (defaultControl) await this.#persistence.put({ ...program, updatedAt: this.#now() });
+  }
+
   async publishControl(input: PublishControlInput): Promise<ControlRecord> {
-    await this.#requireProgram(input.connectionId, input.programId);
-    validateId(input.mRID, 'control mRID');
-    if (!Number.isSafeInteger(input.start) || input.start < 0) throw new Error('control start must be a non-negative safe integer');
-    if (!Number.isSafeInteger(input.duration) || input.duration < 1 || input.duration > 900) {
+    const { connectionId, programId, mRID, start, duration, responseRequired: requested, ...setting } = input;
+    const now = this.#now();
+    const mode = checkedSetting(setting, now, true);
+    const fixedW = 'opModFixedW' in setting;
+    if (fixedW) validateId(mRID, 'control mRID');
+    else checkGridMrid(mRID, 'control mRID');
+    const responseRequired = requested ?? (fixedW ? '03' : '07');
+    if (!Number.isSafeInteger(start) || start < 0) throw new Error('control start must be a non-negative safe integer');
+    if (!Number.isSafeInteger(duration) || duration < 1 || duration > 900) {
       throw new Error('control duration must be between 1 and 900 seconds');
     }
-    const extendedInput = input as PublishControlInput & { opModConnect?: unknown; opModMaxLimW?: unknown };
-    if (extendedInput.opModConnect !== undefined || extendedInput.opModMaxLimW !== undefined) {
-      throw new Error('initial interoperability profile supports only opModFixedW');
-    }
-    if (!Number.isFinite(input.opModFixedW) || Math.abs(input.opModFixedW) > 5_000) {
-      throw new Error('opModFixedW must be within -5000..5000 W');
-    }
-    const responseRequired = input.responseRequired ?? '03';
-    if (!/^[0-9a-fA-F]{2}$/.test(responseRequired) || (Number.parseInt(responseRequired, 16) & ~0x07) !== 0) {
+    if (typeof responseRequired !== 'string' || !/^0[0-7]$/.test(responseRequired)) {
       throw new Error('responseRequired must be a one-byte hexadecimal value using only supported bits 0..2');
     }
-    const existing = await this.#persistence.get<ControlRecord>(input.connectionId, 'control', input.mRID);
-    if (existing) throw new Error('control mRID is immutable and already exists');
-    const now = this.#now();
+    await this.#requireProgram(connectionId, programId);
     const record: ControlRecord = {
-      connectionId: input.connectionId,
+      connectionId,
       recordType: 'control',
-      id: input.mRID,
-      programId: input.programId,
-      mRID: input.mRID,
+      id: mRID,
+      programId,
+      mRID,
       creationTime: now,
-      start: input.start,
-      duration: input.duration,
-      currentStatus: 1,
-      responseRequired: responseRequired.toLowerCase(),
-      opModFixedW: input.opModFixedW,
+      start,
+      duration,
+      currentStatus: start > now ? 0 : 1,
+      responseRequired,
+      ...mode,
       createdAt: now,
       updatedAt: now,
     };
@@ -244,16 +274,42 @@ export class PartnerDomain {
     return programId ? controls.filter((control) => control.programId === programId) : controls;
   }
 
-  async completeControl(connectionId: string, mRID: string, status: number): Promise<ControlRecord> {
+  /** Keep history in storage, but stop advertising elapsed events at the interval boundary. */
+  async publishedControls(connectionId: string, programId: string): Promise<ControlRecord[]> {
+    const now = this.#now();
+    return (await this.controls(connectionId, programId))
+      .filter(control => now < control.start + control.duration)
+      .map(control => control.currentStatus === 0 && now >= control.start
+        ? { ...control, currentStatus: 1, updatedAt: control.start } : control);
+  }
+
+  async cancelControl(connectionId: string, programId: string, mRID: string): Promise<ControlRecord> {
+    const control = await this.#persistence.get<ControlRecord>(connectionId, 'control', mRID);
+    if (!control || control.programId !== programId) throw new Error('control not found in program');
+    if (control.currentStatus === 2) return control;
+    if (control.completedAt !== undefined || this.#now() >= control.start + control.duration) {
+      throw new Error('cannot cancel a completed control');
+    }
+    return this.#complete(control, 2);
+  }
+
+  async completeControl(connectionId: string, mRID: string, status?: number): Promise<ControlRecord> {
     const control = await this.#persistence.get<ControlRecord>(connectionId, 'control', mRID);
     if (!control) throw new Error('control not found');
+    if (control.completedAt !== undefined) return control;
+    return this.#complete(control, status ?? control.currentStatus);
+  }
+
+  async #complete(control: ControlRecord, status: number): Promise<ControlRecord> {
     const now = this.#now();
     const completed = {
       ...control,
       currentStatus: status,
       completedAt: now,
       updatedAt: now,
-      expiresAt: now + this.#retention.historySeconds,
+      expiresAt: status === 2
+        ? Math.max(now + this.#retention.historySeconds, control.start + control.duration)
+        : now + this.#retention.historySeconds,
     };
     await this.#persistence.put(completed);
     return completed;

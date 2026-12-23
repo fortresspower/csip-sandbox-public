@@ -7,11 +7,15 @@ import {
   parseMirrorMeterReading,
   parseMirrorUsagePoint,
   sfdiFromLfdi,
+  serializeDefaultDERControl,
+  serializeDERControl,
+  serializeDERCurve,
   type DERControl,
+  type DERControlBase,
   type ReadingType,
 } from '@fortress-csip/protocol';
 import { PartnerDomain, opaqueToken } from './partner-domain.js';
-import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord } from './persistence/port.js';
+import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord, StoredSetting } from './persistence/port.js';
 
 /** postRate advertised on client-registered MirrorUsagePoints. */
 const REGISTERED_MIRROR_POST_RATE = 60;
@@ -101,8 +105,39 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
   router.get('/r/:programToken/controls', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const program = await requireProgramToken(domain, connectionId, request.params.programToken);
-    const controls = await domain.controls(connectionId, program.id);
-    sendXml(response, listDocument(request, 'DERControlList', controls.map((control) => controlXml(control, program)), 30));
+    const controls = await domain.publishedControls(connectionId, program.id);
+    const items = controls.map(control => serializeDERControl(controlValue(control, program), { listItem: true }));
+    sendXml(response, listDocument(request, 'DERControlList', items, 30));
+  }));
+
+  router.get('/r/:programToken/controls/:controlToken', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const controls = await domain.publishedControls(connectionId, program.id);
+    const control = controls.find(item => opaqueToken('control', connectionId, item.id) === request.params.controlToken);
+    if (!control) throw httpError(404, 'DERControl not found');
+    sendXml(response, serializeDERControl(controlValue(control, program)));
+  }));
+
+  router.get('/r/:programToken/default', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const control = program.defaultControl;
+    if (!control) throw httpError(404, 'DefaultDERControl not found');
+    sendXml(response, serializeDefaultDERControl({
+      href: defaultHref(program), mRID: control.mRID, DERControlBase: controlBase(control, program),
+    }));
+  }));
+
+  router.get('/r/:programToken/curves/:curveToken', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const token = request.params.curveToken;
+    const curve = program.defaultControl?.curve?.token === token
+      ? program.defaultControl.curve
+      : (await domain.publishedControls(connectionId, program.id)).find(control => control.curve?.token === token)?.curve;
+    if (!curve) throw httpError(404, 'DERCurve not found');
+    sendXml(response, serializeDERCurve({ ...curve, href: curveHref(program, token) }));
   }));
 
   router.post('/r/:programToken/responses', route(async (request, response) => {
@@ -124,7 +159,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
       subject: parsed.subject,
       xml: body,
     });
-    if (parsed.status >= 3) await domain.completeControl(connectionId, parsed.subject, control.currentStatus);
+    if (parsed.status >= 3) await domain.completeControl(connectionId, parsed.subject);
     response.setHeader('Location', `/sep2/r/${program.token}/responses/${stored.id}`);
     response.status(201).end();
   }));
@@ -246,35 +281,44 @@ function endDeviceXml(device: DeviceRecord, includeRoot = true): string {
   return includeRoot ? `<EndDevice href="${deviceHref(device)}">${inner}</EndDevice>` : inner;
 }
 
-function programXml(program: ProgramRecord): string {
-  return `<DERProgram href="/sep2/r/${program.token}/program"><mRID>${escapeXml(program.mRID)}</mRID>`
-    + `<primacy>${program.primacy}</primacy><DERControlListLink href="/sep2/r/${program.token}/controls"/></DERProgram>`;
+function defaultHref(program: ProgramRecord): string {
+  return `/sep2/r/${program.token}/default`;
 }
 
-function controlXml(control: ControlRecord, program: ProgramRecord): string {
-  const base = [
-    control.opModConnect !== undefined ? `<opModConnect>${control.opModConnect}</opModConnect>` : '',
-    control.opModMaxLimW !== undefined ? `<opModMaxLimW>${control.opModMaxLimW}</opModMaxLimW>` : '',
-    control.opModFixedW !== undefined ? `<opModFixedW>${control.opModFixedW}</opModFixedW>` : '',
-  ].join('');
-  const value: DERControl = {
+function curveHref(program: ProgramRecord, token: string): string {
+  return `/sep2/r/${program.token}/curves/${token}`;
+}
+
+function programXml(program: ProgramRecord): string {
+  return `<DERProgram href="/sep2/r/${program.token}/program"><mRID>${escapeXml(program.mRID)}</mRID>`
+    + (program.defaultControl ? `<DefaultDERControlLink href="${defaultHref(program)}"/>` : '')
+    + `<DERControlListLink href="/sep2/r/${program.token}/controls"/><primacy>${program.primacy}</primacy></DERProgram>`;
+}
+
+function controlBase(setting: StoredSetting, program: ProgramRecord): DERControlBase {
+  if (setting.curve) {
+    const href = curveHref(program, setting.curve.token);
+    return setting.curve.curveType === 11 ? { opModVoltVar: href } : { opModVoltWatt: href };
+  }
+  return { opModFixedPFInjectW: setting.opModFixedPFInjectW };
+}
+
+function controlValue(control: ControlRecord, program: ProgramRecord): DERControl {
+  return {
+    href: `/sep2/r/${program.token}/controls/${opaqueToken('control', control.connectionId, control.id)}`,
     replyTo: `/sep2/r/${program.token}/responses`,
     responseRequired: control.responseRequired,
     mRID: control.mRID,
     creationTime: control.creationTime,
-    EventStatus: { currentStatus: control.currentStatus },
+    EventStatus: { currentStatus: control.currentStatus, dateTime: control.updatedAt, potentiallySuperseded: false },
     interval: { start: control.start, duration: control.duration },
     DERControlBase: {
-      ...(control.opModConnect !== undefined ? { opModConnect: control.opModConnect } : {}),
-      ...(control.opModMaxLimW !== undefined ? { opModMaxLimW: control.opModMaxLimW } : {}),
-      ...(control.opModFixedW !== undefined ? { opModFixedW: control.opModFixedW } : {}),
+      ...controlBase(control, program),
+      opModConnect: control.opModConnect,
+      opModMaxLimW: control.opModMaxLimW,
+      opModFixedW: control.opModFixedW,
     },
   };
-  return `<DERControl replyTo="${value.replyTo}" responseRequired="${escapeXml(value.responseRequired)}">`
-    + `<mRID>${escapeXml(value.mRID)}</mRID><creationTime>${value.creationTime}</creationTime>`
-    + `<EventStatus><currentStatus>${value.EventStatus.currentStatus}</currentStatus></EventStatus>`
-    + `<interval><start>${value.interval.start}</start><duration>${value.interval.duration}</duration></interval>`
-    + `<DERControlBase>${base}</DERControlBase></DERControl>`;
 }
 
 function usagePointXml(device: DeviceRecord, lane: 'standard' | 'extensions'): string {
@@ -319,7 +363,11 @@ function listDocument(request: Request, root: string, allItems: string[], pollRa
   const next = nextStart < allItems.length
     ? `<Link rel="next" href="${escapeXml(`${request.baseUrl}${request.path}?s=${nextStart}&l=${limit}`)}"/>`
     : '';
-  return document(root, [items.join(''), `<pollRate>${pollRate}</pollRate>`, next], ` all="${allItems.length}" results="${items.length}"`);
+  const counts = ` all="${allItems.length}" results="${items.length}"`;
+  if (root === 'DERProgramList' || root === 'DERControlList') {
+    return document(root, [items.join(''), next], counts + (root === 'DERProgramList' ? ` pollRate="${pollRate}"` : ''));
+  }
+  return document(root, [items.join(''), `<pollRate>${pollRate}</pollRate>`, next], counts);
 }
 
 function pagination(request: Request): { start: number; limit: number } {

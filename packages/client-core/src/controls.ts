@@ -136,6 +136,9 @@ export class ControlPoller {
       for (const control of list.items) {
         const eventId = deriveInternalEventId(this.#connectionId, control.mRID);
         currentAssignments.set(eventId, [...route.assignedLFDIs]);
+        const { opModVoltVar, opModVoltWatt } = control.DERControlBase;
+        if (opModVoltVar) this.#resources.canonicalHref(opModVoltVar);
+        if (opModVoltWatt) this.#resources.canonicalHref(opModVoltWatt);
         if (control.href) this.#resources.canonicalHref(control.href);
         if (control.replyTo) this.#resources.canonicalHref(control.replyTo);
         const responseFlags = Number.parseInt(control.responseRequired, 16);

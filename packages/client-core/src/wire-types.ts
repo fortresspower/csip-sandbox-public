@@ -26,9 +26,33 @@ export interface CsipDerProgram {
   mRID: string;
   primacy: number;
   DERControlListLink?: string;
+  DefaultDERControlLink?: string;
+}
+
+export interface CsipDerCurve {
+  href?: string;
+  mRID: string;
+  creationTime: number;
+  CurveData: Array<{ xvalue: number; yvalue: number }>;
+  curveType: number;
+  autonomousVRefEnable?: boolean;
+  autonomousVRefTimeConstant?: number;
+  openLoopTms?: number;
+  xMultiplier: number;
+  yMultiplier: number;
+  yRefType: number;
+}
+
+export interface CsipDefaultDerControl {
+  href?: string;
+  mRID: string;
+  DERControlBase: CsipDerControlBase;
 }
 
 export interface CsipDerControlBase {
+  opModFixedPFInjectW?: { displacement: number; excitation: boolean; multiplier: number };
+  opModVoltVar?: string;
+  opModVoltWatt?: string;
   opModConnect?: boolean;
   opModMaxLimW?: number;
   opModFixedW?: number;

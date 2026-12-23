@@ -1,5 +1,7 @@
 import {
   parseDERProgramList,
+  parseDefaultDERControl,
+  parseDERCurve,
   parseDERControlList,
   parseDERList,
   parseDeviceCapability,
@@ -22,6 +24,8 @@ import type {
   CsipDer,
   CsipDerCapability,
   CsipDerControl,
+  CsipDefaultDerControl,
+  CsipDerCurve,
   CsipDerControlResponse,
   CsipDerProgram,
   CsipDerStatus,
@@ -187,6 +191,14 @@ export class ResourceClient {
 
   async derControls(href: string): Promise<DiscoveredList<CsipDerControl>> {
     return this.#walkList(href, parseDERControlList, 'DERControlList');
+  }
+
+  async defaultDerControl(href: string): Promise<CsipDefaultDerControl> {
+    return this.#read(href, parseDefaultDERControl);
+  }
+
+  async derCurve(href: string): Promise<CsipDerCurve> {
+    return this.#read(href, parseDERCurve);
   }
 
   async mirrorUsagePoints(href: string): Promise<CsipMirrorUsagePoint[]> {
