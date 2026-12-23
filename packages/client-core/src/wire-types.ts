@@ -68,14 +68,27 @@ export interface CsipDerControlResponse {
   subject: string;
 }
 
+/** IEEE 2030.5 status value; `dateTime` is the time the state applied. */
+export interface CsipStatusValue<T = number> {
+  dateTime?: number;
+  value: T;
+}
+
 export interface CsipDerStatus {
   readingTime: number;
-  operationalModeStatus?: { value: number };
-  genConnectStatus?: { value: number };
+  operationalModeStatus?: CsipStatusValue;
+  genConnectStatus?: CsipStatusValue;
   alarmStatus?: { value: number };
-  stateOfChargeStatus?: { value: number };
-  storConnectStatus?: { value: number };
+  stateOfChargeStatus?: CsipStatusValue;
+  storConnectStatus?: CsipStatusValue;
+  localControlModeStatus?: CsipStatusValue;
+  manufacturerStatus?: CsipStatusValue<string>;
+  inverterStatus?: CsipStatusValue;
+  storageModeStatus?: CsipStatusValue;
 }
+
+/** `legacy` is the original sandbox DERStatus document; `standard` is the IEEE 2030.5-2018 schema form. */
+export type CsipDerStatusEncoding = 'legacy' | 'standard';
 
 export interface CsipDerCapability {
   rtgMaxW?: number;
@@ -96,6 +109,7 @@ export interface CsipReadingType {
   kind?: number;
   dataQualifier?: number;
   flowDirection?: number;
+  phase?: number;
   powerOfTenMultiplier?: number;
   mRID?: string;
 }
@@ -112,11 +126,23 @@ export interface CsipMirrorMeterReading {
   Reading: CsipReading;
 }
 
+/** A MirrorMeterReading that defines a reading without carrying an observation. */
+export interface CsipMirrorMeterReadingDefinition {
+  mRID: string;
+  description?: string;
+  ReadingType: CsipReadingType;
+}
+
 export interface CsipMirrorUsagePoint {
   href?: string;
   mRID: string;
   description?: string;
+  roleFlags?: string;
+  serviceCategoryKind?: number;
+  status?: number;
   postRate?: number;
   deviceLFDI: string;
   MirrorMeterReadings: CsipMirrorMeterReading[];
+  /** Definition-only readings (no Reading element). Absent when there are none. */
+  MirrorMeterReadingDefinitions?: CsipMirrorMeterReadingDefinition[];
 }

@@ -250,6 +250,15 @@ still rejects pages over 500, more than 200,000 list items, link cycles, or more
 300/600-second interval; direct `publish()` remains immediate. Telemetry source reads and sends are
 bounded at 32 concurrent effects, while enrollment and assignment remain capped at eight.
 
+DERStatus keeps its original encoding by default: state of charge in whole percent and connect status
+as a plain number, which is what existing servers read. Set `statusEncoding: 'standard'` on a
+`TelemetryProfile` to send the IEEE 2030.5 form instead, with state of charge in hundredths of a
+percent (57.3 % becomes 5730) and connect status and alarms as HexBinary bit fields.
+
+`TelemetryPublisher.discover(..., { registerReadingTypes: true })` registers one MirrorUsagePoint per
+device for each of W, var, Hz and phase A-to-neutral V, reuses definitions the server already holds,
+and publishes each value to its own Location at that resource's advertised `postRate`.
+
 The checked-in [100,000-site scale evidence](docs/partner/client-core-scale-report.json) used
 500-item pages and injected 20 ms per telemetry write. It completed one staggered 60-second slice
 in 17.0 seconds at 32-way concurrency. The fleet's sustained floor is about 333 standard telemetry

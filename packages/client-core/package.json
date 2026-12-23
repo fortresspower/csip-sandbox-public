@@ -1,6 +1,6 @@
 {
   "name": "@fortress-csip/client-core",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -8,6 +8,6 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@fortress-csip/protocol": "0.1.1"
+    "@fortress-csip/protocol": "0.2.0"
   }
 }

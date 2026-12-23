@@ -4,12 +4,15 @@ import {
   parseDERList,
   parseDeviceCapability,
   parseEndDeviceList,
+  parseDERStatus,
   parseFunctionSetAssignmentsList,
+  parseMirrorUsagePoint,
   parseMirrorUsagePointList,
   serializeEndDevice,
   serializeDERControlResponse,
   serializeDERCapability,
   serializeDERStatus,
+  serializeMirrorMeterReading,
   serializeMirrorUsagePoint,
   type Sep2List,
 } from '@fortress-csip/protocol';
@@ -22,9 +25,11 @@ import type {
   CsipDerControlResponse,
   CsipDerProgram,
   CsipDerStatus,
+  CsipDerStatusEncoding,
   CsipDeviceCapability,
   CsipEndDevice,
   CsipFunctionSetAssignments,
+  CsipMirrorMeterReading,
   CsipMirrorUsagePoint,
 } from './wire-types.js';
 
@@ -66,6 +71,11 @@ export const DEFAULT_MAX_LIST_PAGES = 2_048;
 export const DEFAULT_MAX_LIST_ITEMS = 200_000;
 export const DEFAULT_MAX_PAGE_ITEMS = 500;
 
+export interface DerStatusOptions {
+  /** Defaults to `legacy`, the original sandbox document. */
+  encoding?: CsipDerStatusEncoding;
+}
+
 export class ResourceClient {
   readonly #transport: CsipTransport;
   readonly #store: SessionStore;
@@ -73,6 +83,8 @@ export class ResourceClient {
   readonly #maxItems: number;
   readonly #maxPageItems: number;
   readonly #requestedPageItems: number;
+  /** Cached pages of each MirrorUsagePointList, so a registration can drop them before the next read. */
+  readonly #mirrorListPages = new Map<string, Set<string>>();
 
   constructor(options: ResourceClientOptions) {
     this.#transport = options.transport;
@@ -178,7 +190,63 @@ export class ResourceClient {
   }
 
   async mirrorUsagePoints(href: string): Promise<CsipMirrorUsagePoint[]> {
-    return (await this.#walkList(href, parseMirrorUsagePointList, 'MirrorUsagePointList')).items;
+    const pages = new Set<string>();
+    this.#mirrorListPages.set(this.#listKey(href), pages);
+    return (await this.#walkList(href, parseMirrorUsagePointList, 'MirrorUsagePointList', pages)).items;
+  }
+
+  async mirrorUsagePoint(href: string): Promise<CsipMirrorUsagePoint> {
+    return this.#read(href, parseMirrorUsagePoint);
+  }
+
+  async derStatus(href: string, options: DerStatusOptions = {}): Promise<CsipDerStatus> {
+    return this.#read(href, (xml) => parseDERStatus(xml, options));
+  }
+
+  /**
+   * Registers a MirrorUsagePoint on the discovered MirrorUsagePointListLink and returns its canonical
+   * Location. Requires 201 and a same-origin Location (relative Locations resolve against the request).
+   * Cached list pages are dropped whatever the outcome, so the next inventory read sees the server state.
+   */
+  async registerMirrorUsagePoint(listHref: string, usagePoint: CsipMirrorUsagePoint): Promise<string> {
+    const requestUrl = this.canonicalHref(listHref);
+    let response: CsipResponse;
+    try {
+      response = await this.#transport.post(listHref, serializeMirrorUsagePoint(usagePoint, { schemaOrder: true }));
+    } finally {
+      await this.#invalidateMirrorList(listHref);
+    }
+    if (response.status !== 201) {
+      throw new CsipProtocolError(
+        `MirrorUsagePoint registration at ${requestUrl} returned ${response.status}, not 201`,
+        response.status,
+        response.body,
+      );
+    }
+    const location = headerValue(response.headers, 'location');
+    if (!location) {
+      throw new CsipProtocolError(`MirrorUsagePoint registration at ${requestUrl} returned no Location`, response.status);
+    }
+    let resolved: string;
+    try {
+      resolved = new URL(location, requestUrl).href;
+    } catch {
+      throw new CsipDiscoveryError(`MirrorUsagePoint registration returned an invalid Location: ${location}`);
+    }
+    return this.canonicalHref(resolved);
+  }
+
+  /** POSTs one current reading to a registered MirrorUsagePoint. The update must return 204. */
+  async postMirrorMeterReading(href: string, meterReading: CsipMirrorMeterReading): Promise<CsipResponse> {
+    const response = await this.#transport.post(href, serializeMirrorMeterReading(meterReading, { schemaOrder: true }));
+    if (response.status !== 204) {
+      throw new CsipProtocolError(
+        `MirrorMeterReading update at ${this.canonicalHref(href)} returned ${response.status}, not 204`,
+        response.status,
+        response.body,
+      );
+    }
+    return response;
   }
 
   async ders(href: string): Promise<CsipDer[]> {
@@ -201,8 +269,8 @@ export class ResourceClient {
     return this.#transport.post(href, serializeMirrorUsagePoint(usagePoint));
   }
 
-  async putDerStatus(href: string, status: CsipDerStatus): Promise<CsipResponse> {
-    return this.#transport.put(href, serializeDERStatus(status));
+  async putDerStatus(href: string, status: CsipDerStatus, options: DerStatusOptions = {}): Promise<CsipResponse> {
+    return this.#transport.put(href, serializeDERStatus(status, options));
   }
 
   async putDerCapability(href: string, capability: CsipDerCapability): Promise<CsipResponse> {
@@ -231,7 +299,23 @@ export class ResourceClient {
     }
   }
 
-  async #walkList<T>(initialHref: string, parser: ListParser<T>, label: string): Promise<DiscoveredList<T>> {
+  async #invalidateMirrorList(listHref: string): Promise<void> {
+    const key = this.#listKey(listHref);
+    const pages = this.#mirrorListPages.get(key) ?? new Set<string>();
+    this.#mirrorListPages.delete(key);
+    await Promise.all([...new Set([key, ...pages])].map((page) => this.#store.removeResource(page)));
+  }
+
+  #listKey(href: string): string {
+    return this.canonicalHref(this.#initialListHref(href));
+  }
+
+  async #walkList<T>(
+    initialHref: string,
+    parser: ListParser<T>,
+    label: string,
+    pages?: Set<string>,
+  ): Promise<DiscoveredList<T>> {
     const visited = new Set<string>();
     const items: T[] = [];
     let expectedTotal: number | undefined;
@@ -242,6 +326,7 @@ export class ResourceClient {
       if (visited.has(canonical)) throw new CsipDiscoveryError(`${label} pagination contains a link cycle at ${canonical}`);
       if (visited.size >= this.#maxPages) throw new CsipDiscoveryError(`${label} exceeded the ${this.#maxPages}-page limit`);
       visited.add(canonical);
+      pages?.add(canonical);
       const page: Sep2List<T> = await this.#read(href, parser);
       if (page.items.length > this.#maxPageItems) {
         throw new CsipDiscoveryError(`${label} page exceeded the ${this.#maxPageItems}-item limit`);
@@ -287,4 +372,9 @@ export class ResourceClient {
       ? target.href
       : `${target.pathname}${target.search}${target.hash}`;
   }
+}
+
+function headerValue(headers: Readonly<Record<string, string>>, name: string): string | undefined {
+  const match = Object.keys(headers).find((key) => key.toLowerCase() === name);
+  return match === undefined ? undefined : headers[match];
 }

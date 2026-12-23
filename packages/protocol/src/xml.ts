@@ -6,16 +6,19 @@ import type {
   DER,
   DERProgram,
   DERStatus,
+  DERStatusEncoding,
   DeviceCapability,
   EndDevice,
   FunctionSetAssignments,
   MirrorMeterReading,
+  MirrorMeterReadingDefinition,
   MirrorMeterReadingListPage,
   MirrorUsagePoint,
   ParsedReadingPage,
   ReadingType,
   ResponseStatus,
   Sep2List,
+  StatusValue,
 } from './resources.js';
 
 const NS = 'urn:ieee:std:2030.5:ns';
@@ -180,31 +183,55 @@ function xmlDocument(rootName: string, value: RawRecord): string {
   })}`;
 }
 
-function mmrInner(meterReading: MirrorMeterReading): RawRecord {
+export interface MirrorXmlOptions {
+  /** Emit elements in IEEE 2030.5 schema sequence instead of the legacy sandbox order. */
+  schemaOrder?: boolean;
+}
+
+function readingTypeInner(type: ReadingType, schemaOrder: boolean): RawRecord {
+  const optional = <K extends keyof ReadingType>(key: K): RawRecord =>
+    type[key] === undefined ? {} : { [key]: type[key] };
+  if (schemaOrder) {
+    return {
+      ...optional('dataQualifier'),
+      ...optional('flowDirection'),
+      ...optional('kind'),
+      ...optional('phase'),
+      ...optional('powerOfTenMultiplier'),
+      uom: type.uom,
+      ...(type.mRID ? { mRID: type.mRID } : {}),
+    };
+  }
+  return {
+    ...(type.mRID ? { mRID: type.mRID } : {}),
+    uom: type.uom,
+    ...optional('kind'),
+    ...optional('flowDirection'),
+    ...optional('phase'),
+    ...optional('powerOfTenMultiplier'),
+    ...optional('dataQualifier'),
+  };
+}
+
+function mmrInner(
+  meterReading: MirrorMeterReading | MirrorMeterReadingDefinition,
+  options: MirrorXmlOptions = {},
+): RawRecord {
+  const schemaOrder = options.schemaOrder === true;
+  const reading = 'Reading' in meterReading && meterReading.Reading !== undefined ? meterReading.Reading : undefined;
+  const readingRecord = reading === undefined ? {} : {
+    Reading: {
+      timePeriod: schemaOrder
+        ? { duration: reading.timePeriod.duration, start: reading.timePeriod.start }
+        : { start: reading.timePeriod.start, duration: reading.timePeriod.duration },
+      value: reading.value,
+    },
+  };
+  const readingType = readingTypeInner(meterReading.ReadingType, schemaOrder);
   return {
     mRID: meterReading.mRID,
     ...(meterReading.description ? { description: meterReading.description } : {}),
-    ReadingType: {
-      ...(meterReading.ReadingType.mRID ? { mRID: meterReading.ReadingType.mRID } : {}),
-      uom: meterReading.ReadingType.uom,
-      ...(meterReading.ReadingType.kind !== undefined ? { kind: meterReading.ReadingType.kind } : {}),
-      ...(meterReading.ReadingType.flowDirection !== undefined
-        ? { flowDirection: meterReading.ReadingType.flowDirection }
-        : {}),
-      ...(meterReading.ReadingType.powerOfTenMultiplier !== undefined
-        ? { powerOfTenMultiplier: meterReading.ReadingType.powerOfTenMultiplier }
-        : {}),
-      ...(meterReading.ReadingType.dataQualifier !== undefined
-        ? { dataQualifier: meterReading.ReadingType.dataQualifier }
-        : {}),
-    },
-    Reading: {
-      timePeriod: {
-        start: meterReading.Reading.timePeriod.start,
-        duration: meterReading.Reading.timePeriod.duration,
-      },
-      value: meterReading.Reading.value,
-    },
+    ...(schemaOrder ? { ...readingRecord, ReadingType: readingType } : { ReadingType: readingType, ...readingRecord }),
   };
 }
 
@@ -213,6 +240,7 @@ function parseReadingType(raw: unknown): ReadingType {
   const kind = optionalNumber(value, 'kind');
   const dataQualifier = optionalNumber(value, 'dataQualifier');
   const flowDirection = optionalNumber(value, 'flowDirection');
+  const phase = optionalNumber(value, 'phase');
   const powerOfTenMultiplier = optionalNumber(value, 'powerOfTenMultiplier');
   const mRID = optionalString(value, 'mRID');
   return {
@@ -220,12 +248,22 @@ function parseReadingType(raw: unknown): ReadingType {
     ...(kind !== undefined ? { kind } : {}),
     ...(dataQualifier !== undefined ? { dataQualifier } : {}),
     ...(flowDirection !== undefined ? { flowDirection } : {}),
+    ...(phase !== undefined ? { phase } : {}),
     ...(powerOfTenMultiplier !== undefined ? { powerOfTenMultiplier } : {}),
     ...(mRID !== undefined ? { mRID } : {}),
   };
 }
 
-function parseMirrorMeterReading(raw: RawRecord): MirrorMeterReading {
+function parseMirrorMeterReadingDefinition(raw: RawRecord): MirrorMeterReadingDefinition {
+  const description = optionalString(raw, 'description');
+  return {
+    mRID: requiredString(raw, 'mRID'),
+    ...(description !== undefined ? { description } : {}),
+    ReadingType: parseReadingType(raw.ReadingType),
+  };
+}
+
+function parseMirrorMeterReadingRecord(raw: RawRecord): MirrorMeterReading {
   const reading = asRecord(singleton(raw.Reading, 'Reading', true), 'Reading');
   const timePeriod = asRecord(singleton(reading.timePeriod, 'timePeriod', true), 'timePeriod');
   const description = optionalString(raw, 'description');
@@ -246,14 +284,28 @@ function parseMirrorMeterReading(raw: RawRecord): MirrorMeterReading {
 function parseMirrorUsagePointRecord(root: RawRecord): MirrorUsagePoint {
   const href = resourceHref(root);
   const description = optionalString(root, 'description');
+  const roleFlags = optionalString(root, 'roleFlags');
+  const serviceCategoryKind = optionalNumber(root, 'serviceCategoryKind');
+  const status = optionalNumber(root, 'status');
   const postRate = optionalNumber(root, 'postRate');
+  const entries = listItems(root, 'MirrorMeterReading');
+  // A definition-only MirrorMeterReading has no Reading; it is kept apart so no observation is fabricated.
+  const definitions = entries
+    .filter((entry) => singleton(entry.Reading, 'Reading') === undefined)
+    .map(parseMirrorMeterReadingDefinition);
   return {
     ...(href !== undefined ? { href } : {}),
     mRID: requiredString(root, 'mRID'),
     ...(description !== undefined ? { description } : {}),
+    ...(roleFlags !== undefined ? { roleFlags } : {}),
+    ...(serviceCategoryKind !== undefined ? { serviceCategoryKind } : {}),
+    ...(status !== undefined ? { status } : {}),
     ...(postRate !== undefined ? { postRate } : {}),
     deviceLFDI: requiredString(root, 'deviceLFDI'),
-    MirrorMeterReadings: listItems(root, 'MirrorMeterReading').map(parseMirrorMeterReading),
+    MirrorMeterReadings: entries
+      .filter((entry) => singleton(entry.Reading, 'Reading') !== undefined)
+      .map(parseMirrorMeterReadingRecord),
+    ...(definitions.length > 0 ? { MirrorMeterReadingDefinitions: definitions } : {}),
   };
 }
 
@@ -417,8 +469,16 @@ export function parseDERControlResponse(
   };
 }
 
-export function serializeMirrorMeterReading(meterReading: MirrorMeterReading): string {
-  return xmlDocument('MirrorMeterReading', mmrInner(meterReading));
+export function serializeMirrorMeterReading(
+  meterReading: MirrorMeterReading,
+  options: MirrorXmlOptions = {},
+): string {
+  return xmlDocument('MirrorMeterReading', mmrInner(meterReading, options));
+}
+
+/** Parses one MirrorMeterReading that carries a Reading. */
+export function parseMirrorMeterReading(xml: string, options: XmlParseOptions = {}): MirrorMeterReading {
+  return parseMirrorMeterReadingRecord(parseRoot(xml, 'MirrorMeterReading', options));
 }
 
 /** Canonical batch form (IEEE 2030.5 section 10.11.3(d)): one interval per POST. */
@@ -426,17 +486,33 @@ export function serializeMirrorMeterReadingList(items: MirrorMeterReading[]): st
   return xmlDocument('MirrorMeterReadingList', {
     '@_all': items.length,
     '@_results': items.length,
-    MirrorMeterReading: items.map(mmrInner),
+    MirrorMeterReading: items.map((item) => mmrInner(item)),
   });
 }
 
-export function serializeMirrorUsagePoint(usagePoint: MirrorUsagePoint): string {
+export function serializeMirrorUsagePoint(
+  usagePoint: MirrorUsagePoint,
+  options: MirrorXmlOptions = {},
+): string {
+  const schemaOrder = options.schemaOrder === true;
+  const baseFields = {
+    ...(usagePoint.roleFlags !== undefined ? { roleFlags: usagePoint.roleFlags } : {}),
+    ...(usagePoint.serviceCategoryKind !== undefined ? { serviceCategoryKind: usagePoint.serviceCategoryKind } : {}),
+    ...(usagePoint.status !== undefined ? { status: usagePoint.status } : {}),
+  };
+  const postRate = usagePoint.postRate !== undefined ? { postRate: usagePoint.postRate } : {};
+  const readings = [
+    ...usagePoint.MirrorMeterReadings,
+    ...(usagePoint.MirrorMeterReadingDefinitions ?? []),
+  ].map((item) => mmrInner(item, options));
   return xmlDocument('MirrorUsagePoint', {
     mRID: usagePoint.mRID,
     ...(usagePoint.description ? { description: usagePoint.description } : {}),
-    ...(usagePoint.postRate !== undefined ? { postRate: usagePoint.postRate } : {}),
+    ...(schemaOrder ? baseFields : postRate),
+    ...(schemaOrder ? {} : baseFields),
     deviceLFDI: usagePoint.deviceLFDI,
-    MirrorMeterReading: usagePoint.MirrorMeterReadings.map(mmrInner),
+    MirrorMeterReading: readings,
+    ...(schemaOrder ? postRate : {}),
   });
 }
 
@@ -471,38 +547,119 @@ export function parseDERList(xml: string, options: XmlParseOptions = {}): Sep2Li
   return { ...listMetadata(root, items.length), items };
 }
 
-export function serializeDERStatus(status: DERStatus): string {
+export interface DERStatusXmlOptions {
+  /** Defaults to `legacy`, the sandbox's original document. */
+  encoding?: DERStatusEncoding;
+}
+
+/** IEEE 2030.5 xs:hexBinary text for an unsigned integer of `octets` bytes. */
+function hexBinary(value: number, octets: number, field: string): string {
+  if (!Number.isSafeInteger(value) || value < 0 || value >= 2 ** (8 * octets)) {
+    throw new Error(`${field} must be an integer that fits HexBinary${8 * octets}`);
+  }
+  return value.toString(16).toUpperCase().padStart(2 * octets, '0');
+}
+
+function parseHexBinary(value: unknown, field: string, octets: number): number {
+  const raw = scalarString(value, field, true)!;
+  if (!new RegExp(`^[0-9A-Fa-f]{1,${2 * octets}}$`).test(raw)) {
+    throw new Error(`${field} must be HexBinary${8 * octets}`);
+  }
+  return Number.parseInt(raw, 16);
+}
+
+function statusElement<T>(status: StatusValue<T>, value: unknown = status.value): RawRecord {
+  return { ...(status.dateTime !== undefined ? { dateTime: status.dateTime } : {}), value };
+}
+
+/**
+ * Serializes DERStatus. `standard` emits the IEEE 2030.5-2018 sequence (alarmStatus, genConnectStatus,
+ * inverterStatus, localControlModeStatus, manufacturerStatus, operationalModeStatus, readingTime,
+ * stateOfChargeStatus, storageModeStatus, storConnectStatus) with HexBinary32 alarm and HexBinary8
+ * connect status values. `legacy` keeps the original document byte for byte and appends newer fields.
+ */
+export function serializeDERStatus(status: DERStatus, options: DERStatusXmlOptions = {}): string {
+  const optional = (field: keyof DERStatus, element: () => unknown): RawRecord =>
+    status[field] === undefined ? {} : { [field]: element() };
+  const newer = {
+    ...optional('inverterStatus', () => statusElement(status.inverterStatus!)),
+    ...optional('localControlModeStatus', () => statusElement(status.localControlModeStatus!)),
+    ...optional('manufacturerStatus', () => statusElement(status.manufacturerStatus!)),
+  };
+  if (options.encoding === 'standard') {
+    const connect = (field: 'genConnectStatus' | 'storConnectStatus') => optional(field, () =>
+      statusElement(status[field]!, hexBinary(status[field]!.value, 1, `${field}.value`)));
+    return xmlDocument('DERStatus', {
+      ...optional('alarmStatus', () => hexBinary(status.alarmStatus!.value, 4, 'alarmStatus')),
+      ...connect('genConnectStatus'),
+      ...newer,
+      ...optional('operationalModeStatus', () => statusElement(status.operationalModeStatus!)),
+      readingTime: status.readingTime,
+      ...optional('stateOfChargeStatus', () => statusElement(status.stateOfChargeStatus!)),
+      ...optional('storageModeStatus', () => statusElement(status.storageModeStatus!)),
+      ...connect('storConnectStatus'),
+    });
+  }
   return xmlDocument('DERStatus', {
     readingTime: status.readingTime,
-    ...(status.operationalModeStatus ? { operationalModeStatus: status.operationalModeStatus } : {}),
-    ...(status.genConnectStatus ? { genConnectStatus: status.genConnectStatus } : {}),
-    ...(status.alarmStatus ? { alarmStatus: status.alarmStatus } : {}),
-    ...(status.stateOfChargeStatus ? { stateOfChargeStatus: status.stateOfChargeStatus } : {}),
-    ...(status.storConnectStatus ? { storConnectStatus: status.storConnectStatus } : {}),
+    ...optional('operationalModeStatus', () => statusElement(status.operationalModeStatus!)),
+    ...optional('genConnectStatus', () => statusElement(status.genConnectStatus!)),
+    ...optional('alarmStatus', () => ({ value: status.alarmStatus!.value })),
+    ...optional('stateOfChargeStatus', () => statusElement(status.stateOfChargeStatus!)),
+    ...optional('storConnectStatus', () => statusElement(status.storConnectStatus!)),
+    ...newer,
+    ...optional('storageModeStatus', () => statusElement(status.storageModeStatus!)),
   });
 }
 
-function optionalStatusValue(root: RawRecord, field: string): { value: number } | undefined {
+function optionalStatusValue(root: RawRecord, field: string, hexOctets?: number): StatusValue | undefined {
   const raw = singleton(root[field], field);
   if (raw === undefined) return undefined;
-  return { value: requiredNumber(asRecord(raw, field), 'value') };
+  const record = asRecord(raw, field);
+  const dateTime = optionalNumber(record, 'dateTime');
+  return {
+    ...(dateTime !== undefined ? { dateTime } : {}),
+    value: hexOctets === undefined ? requiredNumber(record, 'value') : parseHexBinary(record.value, `${field}.value`, hexOctets),
+  };
 }
 
-export function parseDERStatus(xml: string, options: XmlParseOptions = {}): DERStatus {
+function optionalStringStatusValue(root: RawRecord, field: string): StatusValue<string> | undefined {
+  const raw = singleton(root[field], field);
+  if (raw === undefined) return undefined;
+  const record = asRecord(raw, field);
+  const dateTime = optionalNumber(record, 'dateTime');
+  const value = singleton(record.value, `${field}.value`, true);
+  if (typeof value === 'object') throw new Error(`${field}.value must be a scalar string`);
+  return { ...(dateTime !== undefined ? { dateTime } : {}), value: String(value) };
+}
+
+/** The standard alarmStatus is a bare HexBinary32; the legacy form wraps a decimal in `value`. */
+function optionalAlarmStatus(root: RawRecord): { value: number } | undefined {
+  const raw = singleton(root.alarmStatus, 'alarmStatus');
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object') return { value: parseHexBinary(raw, 'alarmStatus', 4) };
+  return { value: requiredNumber(asRecord(raw, 'alarmStatus'), 'value') };
+}
+
+export function parseDERStatus(xml: string, options: XmlParseOptions & DERStatusXmlOptions = {}): DERStatus {
   const root = parseRoot(xml, 'DERStatus', options);
-  const operationalModeStatus = optionalStatusValue(root, 'operationalModeStatus');
-  const genConnectStatus = optionalStatusValue(root, 'genConnectStatus');
-  const alarmStatus = optionalStatusValue(root, 'alarmStatus');
-  const stateOfChargeStatus = optionalStatusValue(root, 'stateOfChargeStatus');
-  const storConnectStatus = optionalStatusValue(root, 'storConnectStatus');
-  return {
-    readingTime: requiredNumber(root, 'readingTime'),
-    ...(operationalModeStatus ? { operationalModeStatus } : {}),
-    ...(genConnectStatus ? { genConnectStatus } : {}),
-    ...(alarmStatus ? { alarmStatus } : {}),
-    ...(stateOfChargeStatus ? { stateOfChargeStatus } : {}),
-    ...(storConnectStatus ? { storConnectStatus } : {}),
+  const connectOctets = options.encoding === 'standard' ? 1 : undefined;
+  const fields = {
+    operationalModeStatus: optionalStatusValue(root, 'operationalModeStatus'),
+    genConnectStatus: optionalStatusValue(root, 'genConnectStatus', connectOctets),
+    alarmStatus: optionalAlarmStatus(root),
+    stateOfChargeStatus: optionalStatusValue(root, 'stateOfChargeStatus'),
+    storConnectStatus: optionalStatusValue(root, 'storConnectStatus', connectOctets),
+    inverterStatus: optionalStatusValue(root, 'inverterStatus'),
+    localControlModeStatus: optionalStatusValue(root, 'localControlModeStatus'),
+    manufacturerStatus: optionalStringStatusValue(root, 'manufacturerStatus'),
+    storageModeStatus: optionalStatusValue(root, 'storageModeStatus'),
   };
+  const status: DERStatus = { readingTime: requiredNumber(root, 'readingTime') };
+  for (const [field, value] of Object.entries(fields)) {
+    if (value !== undefined) Object.assign(status, { [field]: value });
+  }
+  return status;
 }
 
 export function serializeDERCapability(capability: DERCapability): string {
@@ -544,7 +701,7 @@ export function serializeMirrorMeterReadingListPage(page: MirrorMeterReadingList
     '@_all': page.all,
     '@_results': page.results,
     ...(page.nextHref ? { Link: { '@_rel': 'next', '@_href': page.nextHref } } : {}),
-    MirrorMeterReading: page.items.map(mmrInner),
+    MirrorMeterReading: page.items.map((item) => mmrInner(item)),
   });
 }
 
@@ -553,7 +710,7 @@ export function parseMirrorMeterReadingList(
   options: XmlParseOptions = {},
 ): ParsedReadingPage {
   const root = parseRoot(xml, 'MirrorMeterReadingList', options);
-  const meterReadings = listItems(root, 'MirrorMeterReading').map(parseMirrorMeterReading);
+  const meterReadings = listItems(root, 'MirrorMeterReading').map(parseMirrorMeterReadingRecord);
   const metadata = listMetadata(root, meterReadings.length);
   return {
     readings: meterReadings.map((meterReading) => ({

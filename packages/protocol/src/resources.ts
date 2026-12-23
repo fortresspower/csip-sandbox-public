@@ -66,15 +66,32 @@ export type ResponseStatus =
   | 252 | 253 | 254;
 export interface DERControlResponse { createdDateTime: number; endDeviceLFDI: string; status: ResponseStatus; subject: string; }
 
-export interface PercentType { value: number; }   // hundredths of a percent in spec; sandbox uses whole %
+/**
+ * IEEE 2030.5 status value. `dateTime` is the time the state applied; the schema requires it, but
+ * the legacy sandbox encoding omits it for the original five fields.
+ */
+export interface StatusValue<T = number> { dateTime?: number; value: T; }
+export type PercentType = StatusValue;   // hundredths of a percent in spec; legacy encoding uses whole %
 export interface DERStatus {
   readingTime: number;
-  operationalModeStatus?: { value: number };
-  genConnectStatus?: { value: number };
+  operationalModeStatus?: StatusValue;
+  genConnectStatus?: StatusValue;
   alarmStatus?: { value: number };
   stateOfChargeStatus?: PercentType;   // storage only
-  storConnectStatus?: { value: number };
+  storConnectStatus?: StatusValue;
+  localControlModeStatus?: StatusValue;          // UInt8: 0 local, 1 remote
+  manufacturerStatus?: StatusValue<string>;      // String6
+  inverterStatus?: StatusValue;                  // UInt8, generation
+  storageModeStatus?: StatusValue;               // UInt8, storage
 }
+
+/**
+ * `legacy` (default) is the sandbox's original DERStatus document: decimal connect status and alarm
+ * values, the original five fields in their original order, and any newer fields after them.
+ * `standard` follows the IEEE 2030.5-2018 schema: schema element order and HexBinary connect
+ * status and alarm values. Values are serialized as given; callers choose their scale.
+ */
+export type DERStatusEncoding = 'legacy' | 'standard';
 export function isStorageDERStatus(s: DERStatus): boolean {
   return s.stateOfChargeStatus !== undefined;
 }
@@ -95,19 +112,28 @@ export interface ReadingType {
   kind?: number;
   dataQualifier?: number;     // 0 none, 2 average, 8 max, 9 min, 12 instantaneous
   flowDirection?: number;     // 1 forward, 19 reverse
+  phase?: number;             // PhaseCode, e.g. 129 phase A to neutral
   powerOfTenMultiplier?: number;
   mRID?: string;              // carries fortress:* convention for extension points
 }
 
 export interface Reading { timePeriod: { start: number; duration: number }; value: number; }
 export interface MirrorMeterReading { mRID: string; description?: string; ReadingType: ReadingType; Reading: Reading; }
+/** A MirrorMeterReading that defines a reading without carrying an observation. */
+export interface MirrorMeterReadingDefinition { mRID: string; description?: string; ReadingType: ReadingType; }
 export interface MirrorUsagePoint {
   href?: string;
   mRID: string;
   description?: string;
+  roleFlags?: string;
+  serviceCategoryKind?: number;
+  status?: number;
   postRate?: number;
   deviceLFDI: string;
+  /** Readings that carry an observation. */
   MirrorMeterReadings: MirrorMeterReading[];
+  /** Definition-only readings (no Reading element). Absent when there are none. */
+  MirrorMeterReadingDefinitions?: MirrorMeterReadingDefinition[];
 }
 
 export interface ParsedReading { mRID: string; description?: string; uom: number; value: number; start: number; convention?: string; }

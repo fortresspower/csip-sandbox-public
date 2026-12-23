@@ -1,3 +1,5 @@
+import type { MirrorMeterReadingDefinition, Reading } from '@fortress-csip/protocol';
+
 export type RecordType =
   | 'connection'
   | 'connection-identity'
@@ -7,7 +9,9 @@ export type RecordType =
   | 'control'
   | 'response'
   | 'telemetry'
-  | 'evidence';
+  | 'evidence'
+  | 'mirror'
+  | 'der-status';
 
 export interface PersistedRecord {
   connectionId: string;
@@ -72,7 +76,28 @@ export interface ExchangeRecord extends PersistedRecord {
   details?: Record<string, unknown>;
 }
 
+/** A MirrorUsagePoint a client registered; `id` is its mRID. */
+export interface MirrorRecord extends PersistedRecord {
+  recordType: 'mirror';
+  mRID: string;
+  token: string;
+  deviceLfdi: string;
+  description?: string;
+  roleFlags?: string;
+  serviceCategoryKind?: number;
+  status?: number;
+  readings: Array<MirrorMeterReadingDefinition & { latest?: Reading }>;
+}
+
+/** The latest DERStatus document for one device; `id` is its LFDI. */
+export interface DerStatusRecord extends PersistedRecord {
+  recordType: 'der-status';
+  xml: string;
+}
+
 export type PartnerRecord =
+  | MirrorRecord
+  | DerStatusRecord
   | ConnectionRecord
   | ConnectionIdentityRecord
   | DeviceRecord

@@ -1,11 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { MirrorMeterReading, MirrorUsagePoint } from '@fortress-csip/protocol';
 import type {
   AssignmentRecord,
   ConnectionIdentityRecord,
   ConnectionRecord,
   ControlRecord,
+  DerStatusRecord,
   DeviceRecord,
   ExchangeRecord,
+  MirrorRecord,
   PartnerPersistence,
   ProgramRecord,
   RetentionPolicy,
@@ -266,6 +269,88 @@ export class PartnerDomain {
       return (await this.#persistence.get<ExchangeRecord>(input.connectionId, input.recordType, id))!;
     }
     return record;
+  }
+
+  /**
+   * Registers a client MirrorUsagePoint. An identical mRID for the same device returns the existing
+   * record with `created: false`; the same mRID for another device is a conflict.
+   */
+  async registerMirror(connectionId: string, usagePoint: MirrorUsagePoint): Promise<{ mirror: MirrorRecord; created: boolean }> {
+    await this.#requireConnection(connectionId);
+    if (!await this.#persistence.get<DeviceRecord>(connectionId, 'device', usagePoint.deviceLFDI)) {
+      throw Object.assign(new Error('MirrorUsagePoint deviceLFDI is not a registered EndDevice'), { status: 422 });
+    }
+    if (!/^[0-9A-Fa-f]{1,32}$/.test(usagePoint.mRID)) {
+      throw Object.assign(new Error('MirrorUsagePoint mRID must be HexBinary128'), { status: 422 });
+    }
+    const readings = [...usagePoint.MirrorMeterReadings, ...(usagePoint.MirrorMeterReadingDefinitions ?? [])]
+      .map(({ mRID, description, ReadingType }) => ({ mRID, ...(description !== undefined ? { description } : {}), ReadingType }));
+    if (readings.length === 0 || new Set(readings.map(({ mRID }) => mRID)).size !== readings.length) {
+      throw Object.assign(new Error('MirrorUsagePoint must define each MirrorMeterReading mRID once'), { status: 422 });
+    }
+    const existing = await this.#persistence.get<MirrorRecord>(connectionId, 'mirror', usagePoint.mRID);
+    if (existing) return { mirror: this.#sameMirror(existing, usagePoint.deviceLFDI), created: false };
+    const now = this.#now();
+    const record: MirrorRecord = {
+      connectionId,
+      recordType: 'mirror',
+      id: usagePoint.mRID,
+      mRID: usagePoint.mRID,
+      token: opaqueToken('mirror', connectionId, usagePoint.mRID),
+      deviceLfdi: usagePoint.deviceLFDI,
+      ...(usagePoint.description !== undefined ? { description: usagePoint.description } : {}),
+      ...(usagePoint.roleFlags !== undefined ? { roleFlags: usagePoint.roleFlags } : {}),
+      ...(usagePoint.serviceCategoryKind !== undefined ? { serviceCategoryKind: usagePoint.serviceCategoryKind } : {}),
+      ...(usagePoint.status !== undefined ? { status: usagePoint.status } : {}),
+      readings,
+      createdAt: now,
+      updatedAt: now,
+    };
+    if (await this.#persistence.put(record, { ifAbsent: true })) return { mirror: record, created: true };
+    const concurrent = (await this.#persistence.get<MirrorRecord>(connectionId, 'mirror', usagePoint.mRID))!;
+    return { mirror: this.#sameMirror(concurrent, usagePoint.deviceLFDI), created: false };
+  }
+
+  mirrors(connectionId: string): Promise<MirrorRecord[]> {
+    return this.#persistence.list(connectionId, 'mirror');
+  }
+
+  async mirrorByToken(connectionId: string, token: string): Promise<MirrorRecord | undefined> {
+    return (await this.mirrors(connectionId)).find((mirror) => mirror.token === token);
+  }
+
+  /** Stores the latest Reading of one registered MirrorMeterReading; its identity and ReadingType must match. */
+  async updateMirrorReading(mirror: MirrorRecord, meterReading: MirrorMeterReading): Promise<MirrorRecord> {
+    const index = mirror.readings.findIndex(({ mRID }) => mRID === meterReading.mRID);
+    if (index < 0) throw Object.assign(new Error('MirrorMeterReading mRID is not registered on this MirrorUsagePoint'), { status: 422 });
+    const registered = mirror.readings[index].ReadingType;
+    const posted = meterReading.ReadingType;
+    if (posted.uom !== registered.uom
+      || (posted.powerOfTenMultiplier ?? 0) !== (registered.powerOfTenMultiplier ?? 0)
+      || (posted.phase ?? 0) !== (registered.phase ?? 0)) {
+      throw Object.assign(new Error('MirrorMeterReading ReadingType does not match its registration'), { status: 422 });
+    }
+    const readings = mirror.readings.map((reading, position) => position === index ? { ...reading, latest: meterReading.Reading } : reading);
+    const updated: MirrorRecord = { ...mirror, readings, updatedAt: this.#now() };
+    await this.#persistence.put(updated);
+    return updated;
+  }
+
+  async saveDerStatus(connectionId: string, lFDI: string, xml: string): Promise<void> {
+    const now = this.#now();
+    const record: DerStatusRecord = { connectionId, recordType: 'der-status', id: lFDI, xml, createdAt: now, updatedAt: now };
+    await this.#persistence.put(record);
+  }
+
+  async derStatus(connectionId: string, lFDI: string): Promise<string | undefined> {
+    return (await this.#persistence.get<DerStatusRecord>(connectionId, 'der-status', lFDI))?.xml;
+  }
+
+  #sameMirror(existing: MirrorRecord, deviceLfdi: string): MirrorRecord {
+    if (existing.deviceLfdi !== deviceLfdi) {
+      throw Object.assign(new Error('MirrorUsagePoint mRID is already registered for another device'), { status: 409 });
+    }
+    return existing;
   }
 
   responses(connectionId: string): Promise<ExchangeRecord[]> {

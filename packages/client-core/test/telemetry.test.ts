@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import {
   parseDERCapability,
   parseDERStatus,
@@ -569,5 +570,120 @@ describe('telemetry publication', () => {
       standardMupMrid: 'MUP-49',
       derStatusHref: '/posting/49/status',
     }]);
+  });
+
+  describe('DERStatus and measurement times', () => {
+    const legacyProfile: TelemetryProfile = {
+      lFDI: DEVICE_ALPHA,
+      intervalSeconds: 300,
+      rateClamped: false,
+      standardMupHref: '/s',
+      standardMupMrid: 'MUP-1',
+      extensionMupHref: '/e',
+      extensionMupMrid: 'fortress:e',
+      derStatusHref: '/st',
+      derCapabilityHref: '/c',
+    };
+    const publishOnce = async (sample: TelemetrySample, profile: TelemetryProfile = legacyProfile) => {
+      const transport = new MemoryTransport();
+      const publisher = new TelemetryPublisher({
+        resources: new ResourceClient({ transport, store: new MemorySessionStore() }),
+        source: { async read() { return sample; } },
+      });
+      const result = await publisher.publish(profile);
+      const body = (href: string): string | undefined => transport.requests.find((request) => request.href === href)?.body;
+      return { result, body, publisher };
+    };
+
+    it('keeps the default encoding byte-identical to the previous release', async () => {
+      const expected = JSON.parse(readFileSync(new URL('./fixtures/legacy-telemetry-bodies.json', import.meta.url), 'utf8')) as Record<string, string>;
+      const { result, body } = await publishOnce(fullSample());
+      expect(result).toMatchObject({ sent: 4, quarantined: 0 });
+      for (const [href, xml] of Object.entries(expected)) expect(body(href)).toBe(xml);
+      expect((await publishOnce(fullSample(), { ...legacyProfile, statusEncoding: 'legacy' })).body('/st')).toBe(expected['/st']);
+    });
+
+    it('sends the standard encoding with hundredths of a percent, bit fields, and the full status set', async () => {
+      const { result, body } = await publishOnce({
+        timestamp: 1_725_000_000,
+        status: {
+          operationalMode: 2,
+          connectionStatus: 0b00111,
+          alarms: 0x10,
+          stateOfChargePercent: 57.3,
+          storageConnectionStatus: 0b10001,
+          localControlModeStatus: 1,
+          manufacturerStatus: 'RUN-01',
+          inverterStatus: 4,
+          storageModeStatus: 1,
+        },
+        timestamps: { status: 1_724_999_990 },
+      }, { ...legacyProfile, statusEncoding: 'standard' });
+      expect(result).toMatchObject({ sent: 1, quarantined: 0 });
+      const xml = body('/st')!;
+      expect(xml).toContain('<stateOfChargeStatus>\n    <dateTime>1724999990</dateTime>\n    <value>5730</value>');
+      expect(xml).toContain('<genConnectStatus>\n    <dateTime>1724999990</dateTime>\n    <value>07</value>');
+      expect(xml).toContain('<storConnectStatus>\n    <dateTime>1724999990</dateTime>\n    <value>11</value>');
+      expect(xml).toContain('<alarmStatus>00000010</alarmStatus>');
+      expect(parseDERStatus(xml, { encoding: 'standard' })).toEqual({
+        alarmStatus: { value: 0x10 },
+        genConnectStatus: { dateTime: 1_724_999_990, value: 7 },
+        inverterStatus: { dateTime: 1_724_999_990, value: 4 },
+        localControlModeStatus: { dateTime: 1_724_999_990, value: 1 },
+        manufacturerStatus: { dateTime: 1_724_999_990, value: 'RUN-01' },
+        operationalModeStatus: { dateTime: 1_724_999_990, value: 2 },
+        readingTime: 1_724_999_990,
+        stateOfChargeStatus: { dateTime: 1_724_999_990, value: 5730 },
+        storageModeStatus: { dateTime: 1_724_999_990, value: 1 },
+        storConnectStatus: { dateTime: 1_724_999_990, value: 0x11 },
+      });
+    });
+
+    it('adds only reported newer status fields to the default encoding and never fills in unknowns', async () => {
+      const { body } = await publishOnce({
+        timestamp: 1_725_000_000,
+        status: { stateOfChargePercent: 57.3, inverterStatus: 0 },
+      });
+      expect(parseDERStatus(body('/st')!)).toEqual({
+        readingTime: 1_725_000_000,
+        stateOfChargeStatus: { value: 57.3 },
+        inverterStatus: { dateTime: 1_725_000_000, value: 0 },
+      });
+      expect(body('/st')).not.toMatch(/operationalModeStatus|genConnectStatus|alarmStatus|storConnectStatus|localControl|manufacturer|storageMode/);
+    });
+
+    it('quarantines status values the schema cannot carry instead of truncating or rounding them', async () => {
+      const cases: Array<[TelemetrySample['status'], TelemetryProfile['statusEncoding'], RegExp]> = [
+        [{ manufacturerStatus: 'TOO-LONG' }, 'legacy', /manufacturerStatus/],
+        [{ storageModeStatus: 1.5 }, 'legacy', /storageModeStatus/],
+        [{ localControlModeStatus: 256 }, 'standard', /localControlModeStatus/],
+        [{ connectionStatus: 1.5 }, 'standard', /connectionStatus/],
+        [{ alarms: -1 }, 'standard', /alarms/],
+      ];
+      for (const [status, statusEncoding, reason] of cases) {
+        const { result, publisher } = await publishOnce({ timestamp: 1, status }, { ...legacyProfile, statusEncoding });
+        expect(result).toMatchObject({ sent: 0, quarantined: 1 });
+        expect(publisher.diagnostics().quarantine.at(-1)?.reason).toMatch(reason);
+      }
+      expect((await publishOnce({ timestamp: 1, status: { connectionStatus: 1.5 } })).result).toMatchObject({ sent: 1 });
+    });
+
+    it('uses each part\'s own measurement time and falls back to the sample timestamp', async () => {
+      const { body } = await publishOnce({
+        timestamp: 1_725_000_000,
+        activePowerW: 1,
+        voltageV: 240,
+        status: { operationalMode: 2 },
+        timestamps: { activePowerW: 1_724_999_950, status: 1_724_999_900 },
+      });
+      const usagePoint = parseMirrorUsagePoint(body('/s')!);
+      expect(usagePoint.MirrorMeterReadings.map(({ mRID, Reading }) => [mRID, Reading.timePeriod.start])).toEqual([
+        ['csip-active-power', 1_724_999_950],
+        ['csip-voltage', 1_725_000_000],
+      ]);
+      expect(parseDERStatus(body('/st')!).readingTime).toBe(1_724_999_900);
+      const invalid = await publishOnce({ timestamp: 1, activePowerW: 1, timestamps: { activePowerW: -5 } });
+      expect(invalid.result).toMatchObject({ quarantined: 1 });
+    });
   });
 });

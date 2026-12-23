@@ -10,7 +10,9 @@ import {
   parseDeviceCapability,
   parseEndDeviceList,
   parseFunctionSetAssignmentsList,
+  parseMirrorMeterReading,
   parseMirrorUsagePoint,
+  parseMirrorUsagePointList,
   serializeDERCapability,
   serializeDERControlResponse,
   serializeDERStatus,
@@ -174,5 +176,172 @@ describe('xml', () => {
     expect(() => parseDeviceCapability(
       '<DeviceCapability xmlns="urn:not-ieee"><pollRate>30</pollRate></DeviceCapability>',
     )).toThrow(/2030\.5 XML namespace/i);
+  });
+
+  describe('DERStatus', () => {
+    const SCHEMA_ORDER = [
+      'alarmStatus', 'genConnectStatus', 'inverterStatus', 'localControlModeStatus', 'manufacturerStatus',
+      'operationalModeStatus', 'readingTime', 'stateOfChargeStatus', 'storageModeStatus', 'storConnectStatus',
+    ];
+    const elementOrder = (xml: string): string[] =>
+      [...xml.matchAll(/^  <(\w+)/gm)].map((match) => match[1]);
+    const every = {
+      readingTime: 1_725_000_100,
+      alarmStatus: { value: 0x24 },
+      genConnectStatus: { dateTime: 1_725_000_090, value: 0x1b },
+      inverterStatus: { dateTime: 1_725_000_091, value: 4 },
+      localControlModeStatus: { dateTime: 1_725_000_092, value: 1 },
+      manufacturerStatus: { dateTime: 1_725_000_093, value: 'E<&>12' },
+      operationalModeStatus: { dateTime: 1_725_000_094, value: 2 },
+      stateOfChargeStatus: { dateTime: 1_725_000_095, value: 5730 },
+      storageModeStatus: { dateTime: 1_725_000_096, value: 1 },
+      storConnectStatus: { dateTime: 1_725_000_097, value: 0x07 },
+    };
+
+    it('round-trips every field, no optional field, and some fields in both encodings', () => {
+      const some = {
+        readingTime: 1_725_000_100,
+        manufacturerStatus: { dateTime: 1_725_000_093, value: 'OK' },
+        storageModeStatus: { dateTime: 1_725_000_096, value: 2 },
+        genConnectStatus: { value: 1 },
+      };
+      for (const encoding of ['legacy', 'standard'] as const) {
+        for (const status of [every, { readingTime: 7 }, some]) {
+          expect(parseDERStatus(serializeDERStatus(status, { encoding }), { encoding })).toEqual(status);
+        }
+      }
+      expect(elementOrder(serializeDERStatus({ readingTime: 7 }, { encoding: 'standard' }))).toEqual(['readingTime']);
+    });
+
+    it('emits the IEEE 2030.5-2018 element order, dateTime before value, and HexBinary bit fields in the standard encoding', () => {
+      const xml = serializeDERStatus(every, { encoding: 'standard' });
+      expect(elementOrder(xml)).toEqual(SCHEMA_ORDER);
+      expect(xml).toContain('<alarmStatus>00000024</alarmStatus>');
+      expect(xml).toContain('<genConnectStatus>\n    <dateTime>1725000090</dateTime>\n    <value>1B</value>\n  </genConnectStatus>');
+      expect(xml).toContain('<storConnectStatus>\n    <dateTime>1725000097</dateTime>\n    <value>07</value>');
+      expect(xml).toContain('<stateOfChargeStatus>\n    <dateTime>1725000095</dateTime>\n    <value>5730</value>');
+      expect(xml).toContain('<value>E&lt;&amp;&gt;12</value>');
+      expect(() => serializeDERStatus({ readingTime: 1, genConnectStatus: { value: 256 } }, { encoding: 'standard' }))
+        .toThrow(/HexBinary8/);
+      expect(() => parseDERStatus(xml.replace('<value>1B</value>', '<value>1G</value>'), { encoding: 'standard' }))
+        .toThrow(/HexBinary8/);
+    });
+
+    it('keeps the legacy document byte for byte and appends newer fields in schema order', () => {
+      const original = {
+        readingTime: 1_725_000_001,
+        operationalModeStatus: { value: 2 },
+        genConnectStatus: { value: 1 },
+        alarmStatus: { value: 0 },
+        stateOfChargeStatus: { value: 54 },
+        storConnectStatus: { value: 1 },
+      };
+      expect(serializeDERStatus(original)).toBe(`<?xml version="1.0" encoding="UTF-8"?>
+<DERStatus xmlns="urn:ieee:std:2030.5:ns">
+  <readingTime>1725000001</readingTime>
+  <operationalModeStatus>
+    <value>2</value>
+  </operationalModeStatus>
+  <genConnectStatus>
+    <value>1</value>
+  </genConnectStatus>
+  <alarmStatus>
+    <value>0</value>
+  </alarmStatus>
+  <stateOfChargeStatus>
+    <value>54</value>
+  </stateOfChargeStatus>
+  <storConnectStatus>
+    <value>1</value>
+  </storConnectStatus>
+</DERStatus>
+`);
+      expect(elementOrder(serializeDERStatus(every))).toEqual([
+        'readingTime', 'operationalModeStatus', 'genConnectStatus', 'alarmStatus', 'stateOfChargeStatus', 'storConnectStatus',
+        'inverterStatus', 'localControlModeStatus', 'manufacturerStatus', 'storageModeStatus',
+      ]);
+    });
+  });
+
+  it('represents definition-only MirrorMeterReadings without fabricating an observation', () => {
+    const definition = {
+      mRID: 'AABBCCDDEEFF00112233445566778899',
+      description: 'Phase A-to-neutral voltage',
+      ReadingType: { uom: Uom.Voltage, dataQualifier: 12, phase: 129, powerOfTenMultiplier: -1 },
+    };
+    const usagePoint = {
+      mRID: '00112233445566778899AABBCCDDEEFF',
+      deviceLFDI: '1111111111111111111111111111111111111111',
+      MirrorMeterReadings: [],
+      MirrorMeterReadingDefinitions: [definition],
+    };
+    const xml = serializeMirrorUsagePoint(usagePoint);
+    expect(xml).not.toContain('<Reading>');
+    expect(xml).toContain('<phase>129</phase>\n      <powerOfTenMultiplier>-1</powerOfTenMultiplier>');
+    expect(parseMirrorUsagePoint(xml)).toEqual(usagePoint);
+
+    const list = parseMirrorUsagePointList(`<MirrorUsagePointList xmlns="urn:ieee:std:2030.5:ns" all="1" results="1">
+      <MirrorUsagePoint href="/mup/9"><mRID>A1</mRID><deviceLFDI>11</deviceLFDI>
+        <MirrorMeterReading><mRID>B1</mRID><ReadingType><uom>38</uom></ReadingType></MirrorMeterReading>
+        <MirrorMeterReading><mRID>B2</mRID><ReadingType><uom>63</uom></ReadingType>
+          <Reading><timePeriod><start>5</start><duration>0</duration></timePeriod><value>-4</value></Reading></MirrorMeterReading>
+      </MirrorUsagePoint></MirrorUsagePointList>`);
+    expect(list.items[0].MirrorMeterReadingDefinitions).toEqual([{ mRID: 'B1', ReadingType: { uom: 38 } }]);
+    expect(list.items[0].MirrorMeterReadings.map(({ mRID, Reading }) => [mRID, Reading.value])).toEqual([['B2', -4]]);
+
+    const reading = { ...definition, Reading: { timePeriod: { start: 9, duration: 0 }, value: 2397 } };
+    expect(parseMirrorMeterReading(serializeMirrorMeterReading(reading))).toEqual(reading);
+    expect(() => parseMirrorMeterReading(serializeMirrorMeterReading({ ...reading, Reading: undefined as never })))
+      .toThrow(/Reading is required/);
+  });
+
+  it('serializes schema-ordered MirrorUsagePoint and MirrorMeterReading on the registration and update paths', () => {
+    const childOrder = (xml: string, indent: string): string[] =>
+      [...xml.matchAll(new RegExp(`^${indent}<(\\w+)`, 'gm'))].map((match) => match[1]);
+
+    const registration = {
+      mRID: '00112233445566778899AABBCCDDEEFF',
+      description: 'Phase A-to-neutral voltage',
+      roleFlags: '0049',
+      serviceCategoryKind: 0,
+      status: 1,
+      postRate: 60,
+      deviceLFDI: '1111111111111111111111111111111111111111',
+      MirrorMeterReadings: [],
+      MirrorMeterReadingDefinitions: [{
+        mRID: 'AABBCCDDEEFF00112233445566778899',
+        description: 'Phase A-to-neutral voltage',
+        ReadingType: {
+          uom: Uom.Voltage,
+          kind: 37,
+          dataQualifier: 12,
+          flowDirection: 1,
+          phase: 129,
+          powerOfTenMultiplier: -1,
+        },
+      }],
+    };
+    const mupXml = serializeMirrorUsagePoint(registration, { schemaOrder: true });
+    expect(childOrder(mupXml, '  ')).toEqual([
+      'mRID', 'description', 'roleFlags', 'serviceCategoryKind', 'status', 'deviceLFDI', 'MirrorMeterReading', 'postRate',
+    ]);
+    expect(childOrder(mupXml, '      ')).toEqual([
+      'dataQualifier', 'flowDirection', 'kind', 'phase', 'powerOfTenMultiplier', 'uom',
+    ]);
+    expect(parseMirrorUsagePoint(mupXml)).toEqual(registration);
+
+    const update = {
+      mRID: 'AABBCCDDEEFF00112233445566778899',
+      description: 'Phase A-to-neutral voltage',
+      ReadingType: registration.MirrorMeterReadingDefinitions[0].ReadingType,
+      Reading: { timePeriod: { start: 1_725_000_000, duration: 0 }, value: 2397 },
+    };
+    const mmrXml = serializeMirrorMeterReading(update, { schemaOrder: true });
+    expect(childOrder(mmrXml, '  ')).toEqual(['mRID', 'description', 'Reading', 'ReadingType']);
+    expect(childOrder(mmrXml, '      ')).toEqual(['duration', 'start']);
+    expect(childOrder(mmrXml, '    ')).toEqual([
+      'timePeriod', 'value', 'dataQualifier', 'flowDirection', 'kind', 'phase', 'powerOfTenMultiplier', 'uom',
+    ]);
+    expect(parseMirrorMeterReading(mmrXml)).toEqual(update);
   });
 });

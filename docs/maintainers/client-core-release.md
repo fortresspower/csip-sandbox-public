@@ -98,3 +98,12 @@ for server LFDI matching and aggregator handling.
 
 Updates the bundled `fast-xml-parser` runtime dependency to `5.12.1` to address
 GHSA-474x-hrwr-fgx4 and GHSA-7cfw-w2rf-f3jc. No public API or behavioral changes.
+
+## 0.7.0 release note
+
+Adds opt-in per-reading-type `MirrorUsagePoint` registration and independent reading
+publication (`registerReadingTypes: true` on `TelemetryPublisher.discover`), definition-only
+`MirrorMeterReading` protocol support in `@fortress-csip/protocol` `0.2.0`, the full
+IEEE 2030.5 `DERStatus` field set with opt-in `statusEncoding: 'standard'` on
+`TelemetryProfile`, and per-part measurement timestamps (`TelemetrySample.timestamps`).
+Default behavior and legacy wire documents remain unchanged.
