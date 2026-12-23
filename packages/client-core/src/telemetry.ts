@@ -68,7 +68,7 @@ interface TelemetryLanes {
   readings: ReadonlySet<TelemetryMeterField>;
 }
 
-/** Current reading routes of the profiles in one call; queued reading jobs for other routes are obsolete. */
+/** A route change can invalidate pending readings for either the device or a reassigned Location. */
 interface ActiveReadingRoutes {
   lFDIs: ReadonlySet<string>;
   hrefs: ReadonlySet<string>;
@@ -808,7 +808,7 @@ function standardMeterReadings(sample: TelemetrySample): CsipMirrorMeterReading[
 
 /**
  * `legacy` keeps the original document. `standard` sends state of charge in hundredths of a percent,
- * connect status and alarms as IEEE 2030.5 bit fields, and stamps every status with the status time.
+ * connect status and alarms as IEEE 2030.5 bit fields, and timestamps all status values except alarms.
  * The four newer statuses always carry the schema's dateTime. Absent values are never filled in.
  */
 function statusPayload(sample: TelemetrySample, encoding: CsipDerStatusEncoding): CsipDerStatus {

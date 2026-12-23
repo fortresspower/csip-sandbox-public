@@ -67,8 +67,8 @@ export type ResponseStatus =
 export interface DERControlResponse { createdDateTime: number; endDeviceLFDI: string; status: ResponseStatus; subject: string; }
 
 /**
- * IEEE 2030.5 status value. `dateTime` is the time the state applied; the schema requires it, but
- * the legacy sandbox encoding omits it for the original five fields.
+ * `dateTime` records when the state applied. Standard encoding requires it, while legacy
+ * documents may omit it.
  */
 export interface StatusValue<T = number> { dateTime?: number; value: T; }
 export type PercentType = StatusValue;   // hundredths of a percent in spec; legacy encoding uses whole %
