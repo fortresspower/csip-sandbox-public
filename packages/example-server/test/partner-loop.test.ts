@@ -13,6 +13,7 @@ import {
   TelemetryPublisher,
   telemetryReadingIdentity,
   type ControlIntent,
+  type ControlSink,
 } from '@fortress-csip/client-core';
 import { makePartnerApp } from '../src/partner-app.js';
 import { createMemoryPersistenceState, MemoryPartnerPersistence } from '../src/persistence/memory.js';
@@ -467,16 +468,14 @@ describe('assigned grid settings', () => {
     const discovery = new AssignmentDiscovery({ resources, store, now });
     const discover = () => discovery.reconcile('/sep2/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]));
     const program = async () => (await discover()).devices.find(d => d.lFDI === DEVICE_ALPHA)!.programs[0];
-    const session = new CsipSession({
-      connectionId, resources, store, now,
-      sink: {
-        async dispatch() { return { status: 'accepted' }; },
-        async reconcile() { return { status: 'accepted' }; },
-        async updateLifecycle() {},
-      },
-    });
+    const sink = {
+      dispatch: vi.fn<ControlSink['dispatch']>().mockResolvedValue({ status: 'accepted' }),
+      reconcile: vi.fn<ControlSink['reconcile']>().mockResolvedValue({ status: 'accepted' }),
+      async updateLifecycle() {},
+    };
+    const session = new CsipSession({ connectionId, resources, store, now, sink });
     return {
-      admin, domain, device, resources, session, discover, program, persistence, transport,
+      admin, domain, device, resources, session, discover, program, persistence, transport, sink, store,
       advance(seconds: number) { clock += seconds; },
     };
   }
@@ -535,6 +534,33 @@ describe('assigned grid settings', () => {
     }
   });
 
+  it.each([
+    ['--volt-var', curve('BB01', -30)],
+    ['--volt-watt', curve('BB01', 0)],
+    ['--fixed-pf', JSON.stringify({ displacement: 950, multiplier: -3, excitation: false })],
+  ])('withdraws pending and reconciles uncertain %s admissions at interval end', async (flag, setting) => {
+    const { admin, session, discover, advance, transport, sink, store } = await setup();
+    try {
+      await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', '--duration', '60', flag, setting);
+      const snapshot = await discover();
+      sink.dispatch.mockRejectedValueOnce(new Error('unknown admission'));
+      expect((await session.runOnce(snapshot)).failedDeliveries).toBe(1);
+      const [uncertain] = await store.listPendingControls();
+      await store.saveControl({
+        ...uncertain, internalEventId: 'pending', admissionState: 'pending',
+        intent: { ...uncertain.intent, internalEventId: 'pending', wireMrid: 'AA03' },
+      });
+      advance(60);
+      sink.reconcile.mockResolvedValueOnce({ status: 'not-admitted' });
+      expect(await session.runOnce(snapshot)).toMatchObject({ delivered: [], failedDeliveries: 0 });
+      expect(sink.dispatch).toHaveBeenCalledTimes(1);
+      expect(sink.reconcile).toHaveBeenCalledExactlyOnceWith(uncertain.intent);
+      expect(await store.listPendingControls()).toEqual([]);
+    } finally {
+      transport.close();
+    }
+  });
+
   it('keeps legacy fixed watts active and listed until normal history cleanup', async () => {
     const { admin, resources, program, advance, transport, domain } = await setup();
     try {
@@ -561,6 +587,10 @@ describe('assigned grid settings', () => {
       await admin('control', 'publish', '--mrid', 'AA02', '--start', '1010', '--duration', '60', '--volt-var', curve('BB02', -30));
       const { controlListHref } = await program();
       const [scheduled] = (await resources.derControls(controlListHref)).items;
+      const acknowledgement = await transport.post(scheduled.replyTo!, `<DERControlResponse xmlns="urn:ieee:std:2030.5:ns">
+        <createdDateTime>1000</createdDateTime><endDeviceLFDI>${DEVICE_ALPHA}</endDeviceLFDI>
+        <status>11</status><subject>AA02</subject></DERControlResponse>`);
+      expect(acknowledgement.status).toBe(201);
       await admin('control', 'cancel', '--mrid', 'AA02');
       advance(10);
       await admin('control', 'cancel', '--mrid', 'AA02');

@@ -114,13 +114,14 @@ export type PartnerRecord =
 
 export interface PutOptions {
   ifAbsent?: boolean;
+  ifMatches?: ControlRecord;
 }
 
 export interface PartnerPersistence {
   get<T extends PartnerRecord>(connectionId: string, recordType: T['recordType'], id: string): Promise<T | undefined>;
   list<T extends PartnerRecord>(connectionId: string, recordType: T['recordType']): Promise<T[]>;
   put(record: PartnerRecord, options?: PutOptions): Promise<boolean>;
-  delete(connectionId: string, recordType: RecordType, id: string): Promise<void>;
+  delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean>;
   createConnectionWithIdentity(connection: ConnectionRecord, identity: ConnectionIdentityRecord): Promise<boolean>;
   authorizeConnectionIdentity(identity: ConnectionIdentityRecord): Promise<boolean>;
   revokeConnectionIdentity(connectionId: string, aggregatorLfdi: string): Promise<void>;

@@ -46,6 +46,18 @@ describe('server-admin command layer', () => {
     expect(await domain.controls('partner-a')).toEqual([expect.objectContaining({ mRID: 'bounded-control', opModFixedW: -3_000 })]);
   });
 
+  it('accepts scientific notation for primacy, timing and fixed watts', async () => {
+    const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence() });
+    await domain.createConnection('test', AGGREGATOR);
+    const scope = ['--connection', 'test', '--program', 'grid'];
+    await runAdminCommand(domain, ['program', 'create', ...scope, '--mrid', 'AA00', '--primacy', '1e1'], () => {});
+    await runAdminCommand(domain, [
+      'control', 'publish', ...scope, '--mrid', 'legacy', '--start', '1e3', '--duration', '3e2', '--fixed-w', '-3e3',
+    ], () => {});
+    expect(await domain.programs('test')).toMatchObject([{ primacy: 10 }]);
+    expect(await domain.controls('test')).toMatchObject([{ start: 1000, duration: 300, opModFixedW: -3000 }]);
+  });
+
   it('rejects unbounded control duration and power', async () => {
     const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence(), now: () => 1_000 });
     await domain.createConnection('partner-a', AGGREGATOR);

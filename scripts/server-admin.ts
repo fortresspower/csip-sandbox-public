@@ -163,7 +163,7 @@ function required(flags: Record<string, string>, name: string): string {
 
 function number(value: string, name: string): number {
   const parsed = Number(value);
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value) || !Number.isFinite(parsed)) throw new Error(`--${name} must be finite`);
+  if (!Number.isFinite(parsed)) throw new Error(`--${name} must be finite`);
   return parsed;
 }
 

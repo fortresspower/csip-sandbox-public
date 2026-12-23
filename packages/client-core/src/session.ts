@@ -81,9 +81,14 @@ export class CsipSession {
           : stored;
         if (attempted !== stored) await this.#store.saveControl(attempted);
         const terminal = terminalLifecycleEffect(attempted);
-        const admission = terminal
-          ? await this.#sink.reconcile(stored.intent)
-          : await this.#sink.dispatch(stored.intent);
+        const { control, interval } = stored.intent;
+        const expiredGrid = (control.opModVoltVar !== undefined || control.opModVoltWatt !== undefined
+          || control.opModFixedPFInjectW !== undefined) && this.#now() >= interval.start + interval.duration;
+        const admission = expiredGrid && stored.admissionState === 'pending'
+          ? { status: 'not-admitted' as const }
+          : terminal || expiredGrid
+            ? await this.#sink.reconcile(stored.intent)
+            : await this.#sink.dispatch(stored.intent);
         if (admission.status === 'not-admitted') {
           await this.#store.completeControlAdmission(
             { ...attempted, admissionState: 'withdrawn' },

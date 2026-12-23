@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ConnectionIdentityRecord,
   ConnectionRecord,
@@ -42,12 +43,17 @@ export class MemoryPartnerPersistence implements PartnerPersistence {
     const recordKey = key(record.connectionId, record.recordType, record.id);
     const existing = this.#state.records.get(recordKey);
     if (options.ifAbsent && existing && !this.#expired(existing)) return false;
+    if (options.ifMatches && !isDeepStrictEqual(existing, options.ifMatches)) return false;
     this.#state.records.set(recordKey, structuredClone(record));
     return true;
   }
 
-  async delete(connectionId: string, recordType: RecordType, id: string): Promise<void> {
-    this.#state.records.delete(key(connectionId, recordType, id));
+  async delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean> {
+    const recordKey = key(connectionId, recordType, id);
+    const existing = this.#state.records.get(recordKey);
+    if (ifTargetLfdi !== undefined && (existing?.recordType !== 'assignment' || existing.targetLfdi !== ifTargetLfdi)) return false;
+    this.#state.records.delete(recordKey);
+    return true;
   }
 
   async createConnectionWithIdentity(

@@ -65,19 +65,35 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
         TableName: this.#tableName,
         Item: item(record),
         ...(options.ifAbsent ? { ConditionExpression: 'attribute_not_exists(PK)' } : {}),
+        ...(options.ifMatches ? {
+          ConditionExpression: '#record = :expected',
+          ExpressionAttributeNames: { '#record': 'record' },
+          ExpressionAttributeValues: { ':expected': options.ifMatches },
+        } : {}),
       }));
       return true;
     } catch (error) {
-      if (options.ifAbsent && isConditionalFailure(error)) return false;
+      if ((options.ifAbsent || options.ifMatches) && isConditionalFailure(error)) return false;
       throw error;
     }
   }
 
-  async delete(connectionId: string, recordType: RecordType, id: string): Promise<void> {
-    await this.#client.send(new DeleteCommand({
-      TableName: this.#tableName,
-      Key: { PK: partitionKey(connectionId), SK: sortKey(recordType, id) },
-    }));
+  async delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean> {
+    try {
+      await this.#client.send(new DeleteCommand({
+        TableName: this.#tableName,
+        Key: { PK: partitionKey(connectionId), SK: sortKey(recordType, id) },
+        ...(ifTargetLfdi !== undefined ? {
+          ConditionExpression: '#record.targetLfdi = :target',
+          ExpressionAttributeNames: { '#record': 'record' },
+          ExpressionAttributeValues: { ':target': ifTargetLfdi },
+        } : {}),
+      }));
+      return true;
+    } catch (error) {
+      if (ifTargetLfdi !== undefined && isConditionalFailure(error)) return false;
+      throw error;
+    }
   }
 
   async createConnectionWithIdentity(

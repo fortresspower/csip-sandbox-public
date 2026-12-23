@@ -177,7 +177,7 @@ export class PartnerDomain {
     const assignments = await this.#persistence.list<AssignmentRecord>(connectionId, 'assignment');
     await Promise.all(assignments
       .filter((assignment) => assignment.targetLfdi === lFDI)
-      .map((assignment) => this.#persistence.delete(connectionId, 'assignment', assignment.id)));
+      .map((assignment) => this.#persistence.delete(connectionId, 'assignment', assignment.id, lFDI)));
     const mirrors = await this.mirrors(connectionId);
     await Promise.all(mirrors
       .filter((mirror) => mirror.deviceLfdi === lFDI)
@@ -204,9 +204,9 @@ export class PartnerDomain {
   }
 
   async removeAssignment(connectionId: string, programId: string, targetLfdi: string): Promise<void> {
-    const assignment = await this.#persistence.get<AssignmentRecord>(connectionId, 'assignment', programId);
-    if (!assignment || assignment.targetLfdi !== targetLfdi) throw new Error('program is not assigned to this device');
-    await this.#persistence.delete(connectionId, 'assignment', programId);
+    if (!await this.#persistence.delete(connectionId, 'assignment', programId, targetLfdi)) {
+      throw new Error('program is not assigned to this device');
+    }
   }
 
   async removeProgram(connectionId: string, programId: string): Promise<void> {
@@ -262,6 +262,7 @@ export class PartnerDomain {
       currentStatus: !fixedW && start > now ? 0 : 1,
       responseRequired,
       ...mode,
+      ...(fixedW ? {} : { expiresAt: start + duration + this.#retention.historySeconds }),
       createdAt: now,
       updatedAt: now,
     };
@@ -307,12 +308,17 @@ export class PartnerDomain {
       currentStatus: status,
       completedAt: now,
       updatedAt: now,
-      expiresAt: status === 2
-        ? Math.max(now + this.#retention.historySeconds, control.start + control.duration)
-        : now + this.#retention.historySeconds,
+      expiresAt: control.opModFixedW === undefined
+        ? control.start + control.duration + this.#retention.historySeconds
+        : status === 2
+          ? Math.max(now + this.#retention.historySeconds, control.start + control.duration)
+          : now + this.#retention.historySeconds,
     };
-    await this.#persistence.put(completed);
-    return completed;
+    if (await this.#persistence.put(completed, { ifMatches: control })) return completed;
+    const current = await this.#persistence.get<ControlRecord>(control.connectionId, 'control', control.id);
+    if (!current || current.completedAt === undefined) throw new Error('control changed during completion');
+    if (status === 2 && current.currentStatus !== 2) throw new Error('cannot cancel a completed control');
+    return current;
   }
 
   async recordExchange(input: RecordExchangeInput): Promise<ExchangeRecord> {

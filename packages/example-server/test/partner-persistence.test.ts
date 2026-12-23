@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { isDeepStrictEqual } from 'node:util';
+import { describe, expect, it, vi } from 'vitest';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { DynamoPartnerPersistence } from '../src/persistence/dynamodb.js';
 import { createMemoryPersistenceState, MemoryPartnerPersistence } from '../src/persistence/memory.js';
@@ -55,6 +56,56 @@ for (const [name, factory] of [
         expect.objectContaining({ lFDI: DEVICE_ALPHA, assignedProgramIds: [] }),
         expect.objectContaining({ lFDI: DEVICE_BETA, assignedProgramIds: ['dispatch'] }),
       ]));
+    });
+
+    it.each(['assignment', 'device'])('preserves a concurrent move during %s removal', async (removal) => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      await domain.createProgram('test', 'grid', 'AA00');
+      await domain.registerDevice('test', DEVICE_ALPHA);
+      await domain.registerDevice('test', DEVICE_BETA);
+      await domain.moveAssignment('test', 'grid', DEVICE_ALPHA);
+      const remove = pair.first.delete.bind(pair.first);
+      vi.spyOn(pair.first, 'delete').mockImplementationOnce(async (...args) => {
+        await domain.moveAssignment('test', 'grid', DEVICE_BETA);
+        return remove(...args);
+      });
+      if (removal === 'assignment') {
+        await expect(domain.removeAssignment('test', 'grid', DEVICE_ALPHA)).rejects.toThrow(/not assigned/);
+      } else {
+        await domain.deleteDevice('test', DEVICE_ALPHA);
+      }
+      expect(await domain.device('test', DEVICE_BETA)).toMatchObject({ assignedProgramIds: ['grid'] });
+      await domain.removeAssignment('test', 'grid', DEVICE_BETA);
+      expect(await domain.device('test', DEVICE_BETA)).toMatchObject({ assignedProgramIds: [] });
+    });
+
+    it('keeps the first terminal transition when cancellation races a response', async () => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      await domain.createProgram('test', 'grid', 'AA00');
+      const event = {
+        connectionId: 'test', programId: 'grid', start: 100, duration: 60,
+        opModFixedPFInjectW: { displacement: 950, multiplier: -3, excitation: false },
+      };
+      await domain.publishControl({ ...event, mRID: 'AA01' });
+      const [cancelled, response] = await Promise.all([
+        domain.cancelControl('test', 'grid', 'AA01'),
+        domain.completeControl('test', 'AA01'),
+      ]);
+      expect(response).toEqual(cancelled);
+      expect(await domain.controls('test')).toMatchObject([{ currentStatus: 2 }]);
+      await domain.publishControl({ ...event, mRID: 'AA02' });
+      const [completion, cancellation] = await Promise.allSettled([
+        domain.completeControl('test', 'AA02'),
+        domain.cancelControl('test', 'grid', 'AA02'),
+      ]);
+      expect(completion.status).toBe('fulfilled');
+      expect(cancellation.status).toBe('rejected');
     });
 
     it('loads legacy watts alongside durable grid settings and preserves cancellation across restarts', async () => {
@@ -142,6 +193,32 @@ for (const [name, factory] of [
 
 for (const [name, factory] of [['memory', memoryPair], ['dynamodb', dynamoPair]] as const) {
   describe(`${name} bounded history retention`, () => {
+    it('retains grid history for 30 seconds beyond the interval with or without a response', async () => {
+      let clock = 100;
+      const now = () => clock;
+      const domain = new PartnerDomain({ persistence: factory(now).first, now, retention: { historySeconds: 30 } });
+      await domain.createConnection('test', AGGREGATOR);
+      await domain.createProgram('test', 'grid', 'AA00');
+      for (const mRID of ['AA01', 'AA02', 'AA03']) {
+        await domain.publishControl({
+          connectionId: 'test', programId: 'grid', start: 110, duration: 60, mRID,
+          responseRequired: mRID === 'AA01' ? '00' : '07',
+          opModFixedPFInjectW: { displacement: 950, multiplier: -3, excitation: false },
+        });
+      }
+      await domain.cancelControl('test', 'grid', 'AA02');
+      await domain.completeControl('test', 'AA03');
+      clock = 169;
+      expect(await domain.publishedControls('test', 'grid')).toMatchObject([
+        { currentStatus: 1 }, { currentStatus: 2 }, { currentStatus: 1 },
+      ]);
+      clock = 199;
+      expect(await domain.publishedControls('test', 'grid')).toEqual([]);
+      expect(await domain.controls('test')).toHaveLength(3);
+      clock = 200;
+      expect(await domain.controls('test')).toEqual([]);
+    });
+
     it('expires completed controls and exchange history while active configuration survives', async () => {
       let clock = 100;
       const pair = factory(() => clock);
@@ -192,7 +269,9 @@ class FakeDocumentClient {
     if (command.constructor.name === 'PutCommand') {
       const item = structuredClone(input.Item);
       const key = `${item.PK}|${item.SK}`;
-      if (input.ConditionExpression && this.#items.has(key)) {
+      if ((input.ConditionExpression === 'attribute_not_exists(PK)' && this.#items.has(key))
+        || (input.ConditionExpression === '#record = :expected'
+          && !isDeepStrictEqual(this.#items.get(key)?.record, input.ExpressionAttributeValues[':expected']))) {
         throw Object.assign(new Error('conditional check failed'), { name: 'ConditionalCheckFailedException' });
       }
       this.#items.set(key, item);
@@ -202,7 +281,13 @@ class FakeDocumentClient {
       return { Item: structuredClone(this.#items.get(`${input.Key.PK}|${input.Key.SK}`)) };
     }
     if (command.constructor.name === 'DeleteCommand') {
-      this.#items.delete(`${input.Key.PK}|${input.Key.SK}`);
+      const key = `${input.Key.PK}|${input.Key.SK}`;
+      const record = this.#items.get(key)?.record as { targetLfdi?: string } | undefined;
+      if (input.ConditionExpression === '#record.targetLfdi = :target'
+        && record?.targetLfdi !== input.ExpressionAttributeValues[':target']) {
+        throw Object.assign(new Error('conditional check failed'), { name: 'ConditionalCheckFailedException' });
+      }
+      this.#items.delete(key);
       return {};
     }
     if (command.constructor.name === 'TransactWriteCommand') {
