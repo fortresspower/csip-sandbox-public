@@ -629,6 +629,43 @@ describe('assigned grid settings', () => {
     }
   });
 
+  it.each([
+    ['--fixed-w', '0'],
+    ['--volt-var', curve('BB02', -30)],
+    ['--volt-watt', curve('BB02', 0)],
+    ['--fixed-pf', JSON.stringify({ displacement: 950, multiplier: -3, excitation: false })],
+  ])('delivers the owed %s cancellation after unassignment and program cleanup', async (flag, value) => {
+    const { admin, domain, device, session, discover, resources, transport, store, advance } = await setup();
+    try {
+      await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', flag, value);
+      const { delivered } = await session.runOnce(await discover());
+      expect(delivered).toMatchObject([{ wireMrid: 'AA02' }]);
+      const replyTo = delivered[0].replyTo!;
+      await admin('assignment', 'remove', '--device-token', device.token);
+      await admin('program', 'remove');
+      expect(await domain.controls('test')).toEqual([]);
+      const result = await session.runOnce(await discover());
+      expect(result.lifecycleUpdates).toMatchObject([{ wireMrid: 'AA02', kind: 'cancelled' }]);
+      expect(result.responses).toEqual({ sent: 1, failed: 0 });
+      expect(await store.listPendingResponses()).toEqual([]);
+      expect(await domain.responses('test')).toContainEqual(expect.objectContaining({
+        category: 'status-6', subject: 'AA02', deviceLfdi: DEVICE_ALPHA,
+      }));
+      await domain.createProgram('test', 'grid', 'AA00');
+      await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', flag, value);
+      const response = { createdDateTime: 1000, endDeviceLFDI: DEVICE_ALPHA, status: 6 as const, subject: 'AA02' };
+      expect((await resources.postControlResponse(replyTo, response)).status).toBe(201);
+      expect((await domain.controls('test'))[0].completedAt).toBeUndefined();
+      expect(await domain.responses('test')).toHaveLength(2);
+      await expect(resources.postControlResponse(replyTo, { ...response, subject: 'AA03' })).rejects.toMatchObject({ status: 404 });
+      await expect(resources.postControlResponse(replyTo, { ...response, endDeviceLFDI: '3'.repeat(40) })).rejects.toMatchObject({ status: 422 });
+      advance(30 * 24 * 60 * 60);
+      await expect(resources.postControlResponse(replyTo, response)).rejects.toMatchObject({ status: 404 });
+    } finally {
+      transport.close();
+    }
+  });
+
   it('exposes no program to an unassigned device and cleans up only the selected program', async () => {
     const { admin, domain, device, discover, program, resources, transport } = await setup();
     try {

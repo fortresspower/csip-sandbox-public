@@ -271,6 +271,27 @@ for (const [name, factory] of [
 
 for (const [name, factory] of [['memory', memoryPair], ['dynamodb', dynamoPair]] as const) {
   describe(`${name} bounded history retention`, () => {
+    it('retains only the original response destination for the configured history window', async () => {
+      let clock = 100;
+      const now = () => clock;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now, retention: { historySeconds: 30 } });
+      await domain.createConnection('test', AGGREGATOR);
+      const program = await domain.createProgram('test', 'grid', 'AA00');
+      const event = { connectionId: 'test', programId: 'grid', start: 100, duration: 60, opModFixedW: 0 };
+      await domain.publishControl({ ...event, mRID: 'active' });
+      await domain.publishControl({ ...event, mRID: 'silent', responseRequired: '00' });
+      await domain.removeProgram('test', 'grid');
+      const restarted = new PartnerDomain({ persistence: pair.restart(), now });
+      clock = 129;
+      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'active')).toBe(true);
+      expect(await restarted.hasRetainedResponseTarget('other', program.token, 'active')).toBe(false);
+      expect(await restarted.hasRetainedResponseTarget('test', 'unknown', 'active')).toBe(false);
+      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'silent')).toBe(false);
+      clock = 130;
+      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'active')).toBe(false);
+    });
+
     it('retains grid history for 30 seconds beyond the interval with or without a response', async () => {
       let clock = 100;
       const now = () => clock;
@@ -317,6 +338,27 @@ for (const [name, factory] of [['memory', memoryPair], ['dynamodb', dynamoPair]]
   });
 }
 
+it('immediately hides withdrawn defaults and removed assignments during DynamoDB replication lag', async () => {
+  const client = new FakeDocumentClient();
+  const persistence = new DynamoPartnerPersistence({
+    client: client as unknown as DynamoDBDocumentClient, tableName: 'partner-state',
+  });
+  const domain = new PartnerDomain({ persistence });
+  await domain.createConnection('test', AGGREGATOR);
+  await domain.createProgram('test', 'grid', 'AA00');
+  await domain.registerDevice('test', DEVICE_ALPHA);
+  await domain.moveAssignment('test', 'grid', DEVICE_ALPHA);
+  await domain.publishDefault({
+    connectionId: 'test', programId: 'grid', mRID: 'AA01',
+    opModFixedPFInjectW: { displacement: 950, multiplier: -3, excitation: false },
+  });
+  client.pauseReplication();
+  await domain.withdrawDefault('test', 'grid');
+  await domain.removeAssignment('test', 'grid', DEVICE_ALPHA);
+  expect((await domain.programs('test'))[0].defaultControl).toBeUndefined();
+  expect(await domain.device('test', DEVICE_ALPHA)).toMatchObject({ assignedProgramIds: [] });
+});
+
 describe('dynamodb transaction error handling', () => {
   it('propagates transaction conflicts instead of reporting an LFDI collision', async () => {
     const client = new FakeDocumentClient();
@@ -336,6 +378,12 @@ describe('dynamodb transaction error handling', () => {
 
 class FakeDocumentClient {
   readonly #items = new Map<string, Record<string, unknown>>();
+  #replica?: Array<Record<string, unknown>>;
+
+  pauseReplication(): void {
+    this.#replica = structuredClone([...this.#items.values()]);
+  }
+
   #nextTransactionCancellation?: Array<{ Code: string }>;
 
   cancelNextTransaction(reasons: Array<{ Code: string }>): void {
@@ -414,7 +462,7 @@ class FakeDocumentClient {
       return {};
     }
     if (command.constructor.name === 'QueryCommand') {
-      const values = [...this.#items.values()];
+      const values = input.ConsistentRead || !this.#replica ? [...this.#items.values()] : this.#replica;
       const items = input.IndexName
         ? values.filter((item) => item.GSI1PK === input.ExpressionAttributeValues[':pk'])
         : values.filter((item) => item.PK === input.ExpressionAttributeValues[':pk']

@@ -144,25 +144,31 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 
   router.post('/r/:programToken/responses', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
-    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const token = request.params.programToken;
     const body = bodyText(request);
     const parsed = parseXml('DERControlResponse', () => parseDERControlResponse(body));
-    const [device, control] = await Promise.all([
+    const [device, program, control] = await Promise.all([
       domain.device(connectionId, parsed.endDeviceLFDI),
+      programByToken(domain, connectionId, token),
       domain.persistence().get<ControlRecord>(connectionId, 'control', parsed.subject),
     ]);
-    if (!device || !control || !belongsToProgram(control, program)) throw httpError(422, 'response does not match this connection, device, and program');
+    const liveControl = program && control && belongsToProgram(control, program) ? control : undefined;
+    const destination = liveControl || await domain.hasRetainedResponseTarget(connectionId, token, parsed.subject);
+    if (!destination && !program) throw httpError(404, 'DERProgram not found');
+    if (!device || !destination) {
+      throw httpError(422, 'response does not match this connection, device, and program');
+    }
     const stored = await domain.recordExchange({
       connectionId,
       recordType: 'response',
-      id: opaqueToken('response', connectionId, `${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`),
+      id: opaqueToken('response', connectionId, `${token}\0${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`),
       category: `status-${parsed.status}`,
       deviceLfdi: parsed.endDeviceLFDI,
       subject: parsed.subject,
       xml: body,
     });
-    if (parsed.status >= 3 && parsed.status !== 11) await domain.completeControl(connectionId, control);
-    response.setHeader('Location', `/sep2/r/${program.token}/responses/${stored.id}`);
+    if (liveControl && parsed.status >= 3 && parsed.status !== 11) await domain.completeControl(connectionId, liveControl);
+    response.setHeader('Location', `/sep2/r/${token}/responses/${stored.id}`);
     response.status(201).end();
   }));
 
@@ -418,8 +424,12 @@ async function requireMirrorToken(domain: PartnerDomain, connectionId: string, t
   return mirror;
 }
 
+async function programByToken(domain: PartnerDomain, connectionId: string, token: string): Promise<ProgramRecord | undefined> {
+  return (await domain.programs(connectionId)).find(candidate => candidate.token === token);
+}
+
 async function requireProgramToken(domain: PartnerDomain, connectionId: string, token: string): Promise<ProgramRecord> {
-  const program = (await domain.programs(connectionId)).find((candidate) => candidate.token === token);
+  const program = await programByToken(domain, connectionId, token);
   if (!program) throw httpError(404, 'DERProgram not found');
   return program;
 }

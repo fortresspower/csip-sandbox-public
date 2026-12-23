@@ -214,9 +214,24 @@ export class PartnerDomain {
     if (!await this.#persistence.deleteUnassignedProgram(program)) {
       throw new Error('program changed or has an assignment to remove first');
     }
+    const now = this.#now();
     for (const control of await this.controls(connectionId, program)) {
+      if (control.responseRequired !== '00') {
+        await this.#persistence.put({
+          connectionId,
+          recordType: 'response-target',
+          id: responseTargetId(program.token, control.mRID),
+          createdAt: now,
+          updatedAt: now,
+          expiresAt: now + this.#retention.historySeconds,
+        });
+      }
       await this.#persistence.deleteProgramControl(control);
     }
+  }
+
+  async hasRetainedResponseTarget(connectionId: string, token: string, subject: string): Promise<boolean> {
+    return !!await this.#persistence.get(connectionId, 'response-target', responseTargetId(token, subject));
   }
 
   async publishDefault(input: PublishDefaultInput): Promise<void> {
@@ -476,6 +491,10 @@ function identityRecord(connection: ConnectionRecord, aggregatorLfdi: string, no
     createdAt: now,
     updatedAt: now,
   };
+}
+
+function responseTargetId(token: string, subject: string): string {
+  return createHash('sha256').update(JSON.stringify([token, subject])).digest('hex');
 }
 
 export function belongsToProgram(control: ControlRecord, program: ProgramRecord): boolean {

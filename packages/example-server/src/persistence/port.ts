@@ -7,6 +7,7 @@ export type RecordType =
   | 'assignment'
   | 'program'
   | 'control'
+  | 'response-target'
   | 'response'
   | 'telemetry'
   | 'evidence'
@@ -111,6 +112,7 @@ export type PartnerRecord =
   | AssignmentRecord
   | ProgramRecord
   | ControlRecord
+  | (PersistedRecord & { recordType: 'response-target'; expiresAt: number })
   | ExchangeRecord;
 
 export interface PutOptions {

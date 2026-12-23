@@ -51,7 +51,7 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
     do {
       const result = await this.#client.send(new QueryCommand({
         TableName: this.#tableName,
-        ConsistentRead: recordType === 'control',
+        ConsistentRead: recordType === 'control' || recordType === 'program' || recordType === 'assignment',
         KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
         ExpressionAttributeValues: { ':pk': partitionKey(connectionId), ':prefix': `${recordType}#` },
         ...(ExclusiveStartKey ? { ExclusiveStartKey } : {}),
