@@ -58,9 +58,11 @@ and retry behavior at the agreed fleet tier before production approval.
 ## Device identity and assignments
 
 An EndDevice LFDI is stable for one partner/site relationship. Client-core callers supply
-40 lowercase hexadecimal characters. Fortress posts the identity in-band and the partner
-stores it for discovery. Enrollment, assignment discovery, and telemetry match server-returned
-EndDevice `lFDI` and MirrorUsagePoint `deviceLFDI` values regardless of hexadecimal case.
+40 lowercase hexadecimal characters. Client-core sends a complete
+[EndDevice registration](../../README.md#registration-and-grid-settings) on each enrollment
+attempt, including retries. The partner stores the identity for discovery. Enrollment, assignment
+discovery, and telemetry match server-returned EndDevice `lFDI` and MirrorUsagePoint
+`deviceLFDI` values regardless of hexadecimal case.
 Case differences do not distinguish devices. Duplicate or ambiguous identities remain an error.
 
 The partner may include the aggregator's own EndDevice in the EndDeviceList. Assignment
@@ -77,8 +79,10 @@ path; it does not fall back to a fleet broadcast.
 
 The initial interoperable control is a bounded `DERControl` using `opModFixedW`. The interval uses
 epoch seconds, has a positive duration, and is bounded to 900 seconds by the example server.
-Deployment policy may impose a smaller per-device limit. Mixing `opModFixedW` with unsupported
-control modes is rejected.
+Deployment policy may impose a smaller per-device limit. The example server accepts one mode
+per event. Its optional [grid settings](../../README.md#registration-and-grid-settings) extend
+the fixed-watt profile. For control polling, client-core uses the DERProgramList `pollRate`
+unless the DERControlList advertises its own rate.
 
 The server supplies:
 
