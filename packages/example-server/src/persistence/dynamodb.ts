@@ -67,7 +67,10 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
       const put = {
         TableName: this.#tableName,
         Item: item(record),
-        ...(options.ifAbsent ? { ConditionExpression: 'attribute_not_exists(PK)' } : {}),
+        ...(options.ifAbsent && (record.recordType === 'response' ? {
+          ConditionExpression: 'attribute_not_exists(PK) OR expiresAt <= :now',
+          ExpressionAttributeValues: { ':now': this.#now() },
+        } : { ConditionExpression: 'attribute_not_exists(PK)' })),
         ...(options.ifMatches ? {
           ConditionExpression: '#record = :expected',
           ExpressionAttributeNames: { '#record': 'record' },

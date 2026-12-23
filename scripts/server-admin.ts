@@ -89,8 +89,8 @@ export async function runAdminCommand(domain: PartnerDomain, argv: string[], out
   const connectionId = required(flags, 'connection');
   const programId = required(flags, 'program');
   if (resource === 'program' && action === 'remove') {
-    await domain.removeProgram(connectionId, programId);
-    return output({ connectionId, programId, removed: true });
+    const removed = await domain.removeProgram(connectionId, programId);
+    return output({ connectionId, programId, removed });
   }
   if (resource === 'default' && action === 'withdraw') {
     await domain.withdrawDefault(connectionId, programId);

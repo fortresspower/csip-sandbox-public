@@ -153,6 +153,36 @@ for (const [name, factory] of [
       expect(await restarted.controls('test')).toEqual([]);
     });
 
+    it.each([false, true])('resumes interrupted control deletion with replacement present = %s', async replacement => {
+      let clock = 100;
+      const now = () => clock;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      const original = await domain.createProgram('test', 'grid', 'AA00');
+      const event = { connectionId: 'test', programId: 'grid', start: 100, duration: 60, opModFixedW: 0 };
+      await domain.publishControl({ ...event, mRID: 'old' });
+      vi.spyOn(pair.first, 'deleteProgramControl').mockRejectedValueOnce(new Error('delete unavailable'));
+      await expect(domain.removeProgram('test', 'grid')).rejects.toThrow(/delete unavailable/);
+      expect(await domain.programs('test')).toEqual([]);
+      expect(await domain.controls('test')).toMatchObject([{ mRID: 'old' }]);
+      const target = await domain.retainedResponseTarget('test', original.token, 'old');
+      expect(target).toBeDefined();
+      clock = 110;
+      const restarted = new PartnerDomain({ persistence: pair.restart(), now });
+      if (replacement) {
+        await restarted.createProgram('test', 'grid', 'AA00');
+        await restarted.publishControl({ ...event, mRID: 'new' });
+      }
+      const programs = await restarted.programs('test');
+      expect(await restarted.removeProgram('test', 'grid')).toBe(!replacement);
+      expect(await restarted.programs('test')).toEqual(programs);
+      expect((await restarted.controls('test')).map(control => control.mRID)).toEqual(replacement ? ['new'] : []);
+      expect(await restarted.retainedResponseTarget('test', original.token, 'old')).toEqual(target);
+      if (!replacement) await restarted.createProgram('test', 'grid', 'AA00');
+      await expect(restarted.publishControl({ ...event, mRID: 'old' })).resolves.toMatchObject({ mRID: 'old' });
+    });
+
     it('requires a fresh cleanup snapshot if a control is published during removal', async () => {
       const now = () => 100;
       const pair = factory(now);
@@ -311,6 +341,33 @@ for (const [name, factory] of [
 
 for (const [name, factory] of [['memory', memoryPair], ['dynamodb', dynamoPair]] as const) {
   describe(`${name} bounded history retention`, () => {
+    it('replaces an expired response during retained delivery and deduplicates live retries', async () => {
+      let clock = 100;
+      const now = () => clock;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now, retention: { historySeconds: 30 } });
+      await domain.createConnection('test', AGGREGATOR);
+      const program = await domain.createProgram('test', 'grid', 'AA00');
+      await domain.publishControl({
+        connectionId: 'test', programId: 'grid', mRID: 'event', start: 100, duration: 60, opModFixedW: 0,
+      });
+      const response = {
+        connectionId: 'test', recordType: 'response' as const, id: 'receipt', category: 'status-1',
+        deviceLfdi: DEVICE_ALPHA, subject: 'event',
+      };
+      const first = await domain.recordExchange(response);
+      clock = 120;
+      await domain.removeProgram('test', 'grid');
+      expect(await domain.recordExchange(response)).toEqual(first);
+      clock = 135;
+      expect(await domain.retainedResponseTarget('test', program.token, 'event')).toBeDefined();
+      const retry = await domain.recordExchange(response);
+      expect(retry).toMatchObject({ id: 'receipt', createdAt: 135, expiresAt: 165 });
+      clock = 136;
+      expect(await domain.recordExchange(response)).toEqual(retry);
+      expect(await domain.responses('test')).toEqual([retry]);
+    });
+
     it('retains only the original response destination for the configured history window', async () => {
       let clock = 100;
       const now = () => clock;
@@ -435,7 +492,10 @@ class FakeDocumentClient {
     if (command.constructor.name === 'PutCommand') {
       const item = structuredClone(input.Item);
       const key = `${item.PK}|${item.SK}`;
-      if ((input.ConditionExpression === 'attribute_not_exists(PK)' && this.#items.has(key))
+      const existing = this.#items.get(key);
+      if ((input.ConditionExpression === 'attribute_not_exists(PK)' && existing)
+        || (input.ConditionExpression === 'attribute_not_exists(PK) OR expiresAt <= :now' && existing
+          && !(typeof existing.expiresAt === 'number' && existing.expiresAt <= input.ExpressionAttributeValues[':now']))
         || (input.ConditionExpression === '#record = :expected'
           && !isDeepStrictEqual(this.#items.get(key)?.record, input.ExpressionAttributeValues[':expected']))) {
         throw Object.assign(new Error('conditional check failed'), { name: 'ConditionalCheckFailedException' });
