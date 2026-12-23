@@ -66,6 +66,8 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
       return refuse('sFDI does not match lFDI.');
     }
     if (!/^[+-]?\d+$/.test(parsed.changedTime)) return refuse('changedTime must be an integer.');
+    const time = BigInt(parsed.changedTime);
+    if (BigInt.asIntN(64, time) !== time) return refuse('changedTime is outside the signed 64-bit range.');
     const { device, created } = await domain.registerDevice(connectionId, parsed.lFDI);
     response.setHeader('Location', deviceHref(device));
     response.status(created ? 201 : 200).end();
@@ -275,9 +277,10 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 }
 
 function endDeviceXml(device: DeviceRecord, includeRoot = true): string {
-  const inner = `<lFDI>${escapeXml(device.lFDI)}</lFDI>`
-    + `<FunctionSetAssignmentsListLink href="/sep2/r/${device.token}/assignments"/>`
-    + `<DERListLink href="/sep2/r/${device.token}/ders"/>`;
+  const inner = `<DERListLink href="/sep2/r/${device.token}/ders" all="1"/>`
+    + `<lFDI>${escapeXml(device.lFDI)}</lFDI><sFDI>${sfdiFromLfdi(device.lFDI)}</sFDI>`
+    + `<changedTime>${device.updatedAt}</changedTime>`
+    + `<FunctionSetAssignmentsListLink href="/sep2/r/${device.token}/assignments" all="${device.assignedProgramIds.length ? 1 : 0}"/>`;
   return includeRoot ? `<EndDevice href="${deviceHref(device)}">${inner}</EndDevice>` : inner;
 }
 
@@ -364,8 +367,9 @@ function listDocument(request: Request, root: string, allItems: string[], pollRa
     ? `<Link rel="next" href="${escapeXml(`${request.baseUrl}${request.path}?s=${nextStart}&l=${limit}`)}"/>`
     : '';
   const counts = ` all="${allItems.length}" results="${items.length}"`;
-  if (root === 'DERProgramList' || root === 'DERControlList') {
-    return document(root, [items.join(''), next], counts + (root === 'DERProgramList' ? ` pollRate="${pollRate}"` : ''));
+  if (root === 'DERControlList') return document(root, [items.join(''), next], counts);
+  if (root === 'DERProgramList' || root === 'EndDeviceList') {
+    return document(root, [items.join(''), next], counts + ` pollRate="${pollRate}"`);
   }
   return document(root, [items.join(''), `<pollRate>${pollRate}</pollRate>`, next], counts);
 }

@@ -14,6 +14,7 @@ import {
   parseMirrorUsagePoint,
   parseMirrorUsagePointList,
   serializeDERCapability,
+  serializeDERControl,
   serializeDERControlResponse,
   serializeDERStatus,
   serializeEndDevice,
@@ -26,6 +27,22 @@ const fixture = (name: string): string =>
   readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
 
 describe('xml', () => {
+  it('emits EventStatus, interval and power factor in schema order regardless of input key order', () => {
+    const xml = serializeDERControl({
+      mRID: 'AA02', responseRequired: '00', creationTime: 100,
+      EventStatus: { potentiallySuperseded: false, dateTime: 101, currentStatus: 1 },
+      interval: { start: 101, duration: 60 },
+      DERControlBase: { opModFixedPFInjectW: { multiplier: -3, excitation: true, displacement: 950 } },
+    });
+    expect(xml.replace(/>\s+</g, '><')).toContain(
+      '<mRID>AA02</mRID><creationTime>100</creationTime><EventStatus><currentStatus>1</currentStatus>'
+      + '<dateTime>101</dateTime><potentiallySuperseded>false</potentiallySuperseded></EventStatus>'
+      + '<interval><duration>60</duration><start>101</start></interval><DERControlBase><opModFixedPFInjectW>'
+      + '<displacement>950</displacement><excitation>true</excitation><multiplier>-3</multiplier>'
+      + '</opModFixedPFInjectW></DERControlBase>',
+    );
+  });
+
   it('appends a zero check digit when the first 36 bits give decimal 19', () => {
     const xml = serializeEndDevice({ lFDI: '000000013'.padEnd(40, 'f') });
     expect(xml).toContain('<sFDI>190</sFDI>');

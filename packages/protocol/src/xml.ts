@@ -467,7 +467,14 @@ function controlBaseInner(base: DERControlBase): RawRecord {
 export function serializeDERControl(control: DERControl, options: { listItem?: boolean } = {}): string {
   const value = {
     '@_href': control.href, '@_replyTo': control.replyTo, '@_responseRequired': control.responseRequired,
-    mRID: control.mRID, creationTime: control.creationTime, EventStatus: control.EventStatus,
+    mRID: control.mRID,
+    creationTime: control.creationTime,
+    EventStatus: {
+      currentStatus: control.EventStatus.currentStatus,
+      dateTime: control.EventStatus.dateTime,
+      potentiallySuperseded: control.EventStatus.potentiallySuperseded,
+      potentiallySupersededTime: control.EventStatus.potentiallySupersededTime,
+    },
     interval: { duration: control.interval.duration, start: control.interval.start },
     DERControlBase: controlBaseInner(control.DERControlBase),
   };

@@ -259,7 +259,7 @@ export class PartnerDomain {
       creationTime: now,
       start,
       duration,
-      currentStatus: start > now ? 0 : 1,
+      currentStatus: !fixedW && start > now ? 0 : 1,
       responseRequired,
       ...mode,
       createdAt: now,
@@ -274,11 +274,11 @@ export class PartnerDomain {
     return programId ? controls.filter((control) => control.programId === programId) : controls;
   }
 
-  /** Keep history in storage, but stop advertising elapsed events at the interval boundary. */
+  /** Grid events expire on the wire. Legacy fixed watts retain their original history-based visibility. */
   async publishedControls(connectionId: string, programId: string): Promise<ControlRecord[]> {
     const now = this.#now();
     return (await this.controls(connectionId, programId))
-      .filter(control => now < control.start + control.duration)
+      .filter(control => control.opModFixedW !== undefined || now < control.start + control.duration)
       .map(control => control.currentStatus === 0 && now >= control.start
         ? { ...control, currentStatus: 1, updatedAt: control.start } : control);
   }

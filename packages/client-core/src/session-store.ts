@@ -13,6 +13,7 @@ export interface AssignedProgram {
   primacy: number;
   controlListHref: string;
   defaultControlHref?: string;
+  listPollRate?: number;
   functionSetAssignmentMrid?: string;
   functionSetAssignmentHref?: string;
 }

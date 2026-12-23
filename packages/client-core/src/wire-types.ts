@@ -27,6 +27,7 @@ export interface CsipDerProgram {
   primacy: number;
   DERControlListLink?: string;
   DefaultDERControlLink?: string;
+  listPollRate?: number;
 }
 
 export interface CsipDerCurve {

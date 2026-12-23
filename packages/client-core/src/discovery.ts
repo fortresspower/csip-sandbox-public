@@ -188,6 +188,7 @@ export class AssignmentDiscovery {
               ...(program.href ? { href: program.href } : {}),
               primacy: program.primacy,
               controlListHref: program.DERControlListLink,
+              ...(program.listPollRate !== undefined ? { listPollRate: program.listPollRate } : {}),
               functionSetAssignmentMrid: assignment.mRID,
               ...(assignment.href ? { functionSetAssignmentHref: assignment.href } : {}),
             });

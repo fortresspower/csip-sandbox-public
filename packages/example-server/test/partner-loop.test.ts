@@ -50,6 +50,8 @@ describe('production-shaped partner loop', () => {
     ['<sFDI>45812984497</sFDI><changedTime>1</changedTime>', 'sFDI does not match lFDI.'],
     ['<sFDI>190</sFDI><changedTime>1</changedTime>', 'sFDI does not match lFDI.'],
     ['<sFDI>45812984496</sFDI><changedTime>1.5</changedTime>', 'changedTime must be an integer.'],
+    [`<sFDI>45812984496</sFDI><changedTime>${2n ** 63n}</changedTime>`, 'changedTime is outside the signed 64-bit range.'],
+    [`<sFDI>45812984496</sFDI><changedTime>${-(2n ** 63n) - 1n}</changedTime>`, 'changedTime is outside the signed 64-bit range.'],
   ])('rejects invalid registration fields before storage (%s)', async (fields, reason) => {
     const persistence = new MemoryPartnerPersistence();
     const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'partner-a' });
@@ -62,6 +64,21 @@ describe('production-shaped partner loop', () => {
     expect(response.type).toBe('text/plain');
     expect(response.text).toBe(reason);
     expect(await domain.devices('partner-a')).toHaveLength(0);
+  });
+
+  it('accepts complete registrations with optional fields and returns a complete EndDevice in schema order', async () => {
+    const persistence = new MemoryPartnerPersistence();
+    const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'test', now: () => 1000 });
+    await domain.createConnection('test', AGGREGATOR);
+    const capability = await request(app).get('/sep2/capability');
+    const href = /EndDeviceListLink href="([^"]+)"/.exec(capability.text)![1];
+    const body = `<EndDevice xmlns="urn:ieee:std:2030.5:ns"><lFDI>${DEVICE_ALPHA}</lFDI>`
+      + '<sFDI>045812984496</sFDI><changedTime>999</changedTime><enabled>true</enabled></EndDevice>';
+    const created = await request(app).post(href).type('application/sep+xml').send(body).expect(201);
+    const repeated = await request(app).post(href).type('application/sep+xml').send(body).expect(200);
+    expect(repeated.headers.location).toBe(created.headers.location);
+    const device = await request(app).get(created.headers.location).expect(200);
+    expect(device.text).toContain(`/><lFDI>${DEVICE_ALPHA}</lFDI><sFDI>45812984496</sFDI><changedTime>1000</changedTime><FunctionSetAssignmentsListLink`);
   });
 
   it('discovers variable paths, enrolls devices, follows assignment moves, and records responses and telemetry', async () => {
@@ -125,7 +142,10 @@ describe('production-shaped partner loop', () => {
         async updateLifecycle() {},
       },
     });
-    expect(await session.runOnce(snapshot)).toMatchObject({ delivered: [expect.objectContaining({ wireMrid: 'device-alpha-discharge' })] });
+    expect(await session.runOnce(snapshot)).toMatchObject({
+      delivered: [expect.objectContaining({ wireMrid: 'device-alpha-discharge' })],
+      pollRates: [{ seconds: 30 }],
+    });
     expect(dispatched[0].assignedLFDIs).toEqual([DEVICE_ALPHA]);
     await session.recordOutcome(dispatched[0].internalEventId, 'started');
     await session.recordOutcome(dispatched[0].internalEventId, 'completed');
@@ -510,6 +530,46 @@ describe('assigned grid settings', () => {
       expect((await program()).defaultControlHref).toBeUndefined();
       await expect(resources.defaultDerControl(defaultControlHref!)).rejects.toMatchObject({ status: 404 });
       await expect(resources.derCurve(href)).rejects.toMatchObject({ status: 404 });
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('keeps legacy fixed watts active and listed until normal history cleanup', async () => {
+    const { admin, resources, program, advance, transport, domain } = await setup();
+    try {
+      const { controlListHref } = await program();
+      await admin('control', 'publish', '--mrid', 'legacy', '--start', '1010', '--duration', '60', '--fixed-w', '0');
+      const list = () => resources.derControls(controlListHref);
+      const original = (await list()).items[0];
+      expect(original).toMatchObject({
+        mRID: 'legacy', responseRequired: '03', EventStatus: { currentStatus: 1 }, DERControlBase: { opModFixedW: 0 },
+      });
+      advance(70);
+      expect((await list()).items).toEqual([original]);
+      await domain.completeControl('test', 'legacy');
+      advance(1);
+      expect((await list()).items).toHaveLength(1);
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('keeps a scheduled cancellation visible through its interval without dispatching it', async () => {
+    const { admin, resources, session, discover, program, advance, transport } = await setup();
+    try {
+      await admin('control', 'publish', '--mrid', 'AA02', '--start', '1010', '--duration', '60', '--volt-var', curve('BB02', -30));
+      const { controlListHref } = await program();
+      const [scheduled] = (await resources.derControls(controlListHref)).items;
+      await admin('control', 'cancel', '--mrid', 'AA02');
+      advance(10);
+      await admin('control', 'cancel', '--mrid', 'AA02');
+      expect((await resources.derControls(controlListHref)).items).toEqual([
+        { ...scheduled, EventStatus: { ...scheduled.EventStatus, currentStatus: 2 } },
+      ]);
+      expect((await session.runOnce(await discover())).delivered).toEqual([]);
+      advance(60);
+      expect((await resources.derControls(controlListHref)).items).toEqual([]);
     } finally {
       transport.close();
     }

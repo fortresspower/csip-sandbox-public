@@ -87,6 +87,12 @@ describe('server-admin command layer', () => {
     await expect(invalid({ yRefType: 2 })).rejects.toThrow(/yRefType/);
     await expect(invalid({ xMultiplier: -10 })).rejects.toThrow(/xMultiplier/);
     await expect(invalid({ CurveData: [] })).rejects.toThrow(/CurveData/);
+    await expect(invalid({ CurveData: Array.from({ length: 11 }, (_, xvalue) => ({ xvalue, yvalue: 0 })) })).rejects.toThrow(/CurveData/);
+    await expect(invalid({ openLoopTms: 65536 })).rejects.toThrow(/openLoopTms/);
+    await expect(invalid({ autonomousVRefEnable: false })).rejects.toThrow(/autonomousVRefEnable/);
+    await expect(invalid({ yMultiplier: -1, CurveData: [{ ...point, yvalue: 1001 }] })).rejects.toThrow(/yvalue/);
+    await expect(publish('default', '--volt-var', JSON.stringify({ ...curve, autonomousVRefEnable: true })))
+      .rejects.toThrow(/autonomousVRefTimeConstant/);
     await expect(invalid({ CurveData: [point, point] })).rejects.toThrow(/increase/);
     await expect(invalid({ CurveData: [{ ...point, yvalue: -1 }] })).rejects.toThrow(/yvalue/);
     await expect(domain.publishControl({
