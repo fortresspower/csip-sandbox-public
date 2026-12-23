@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ConnectionIdentityRecord,
   ConnectionRecord,
+  ControlRecord,
+  ProgramRecord,
   PartnerPersistence,
   PartnerRecord,
   PutOptions,
@@ -42,6 +44,10 @@ export class MemoryPartnerPersistence implements PartnerPersistence {
   async put(record: PartnerRecord, options: PutOptions = {}): Promise<boolean> {
     const recordKey = key(record.connectionId, record.recordType, record.id);
     const existing = this.#state.records.get(recordKey);
+    if (options.ifProgram) {
+      const program = this.#state.records.get(key(record.connectionId, 'program', options.ifProgram.id));
+      if (program?.recordType !== 'program' || program.token !== options.ifProgram.token) return false;
+    }
     if (options.ifAbsent && existing && !this.#expired(existing)) return false;
     if (options.ifMatches && !isDeepStrictEqual(existing, options.ifMatches)) return false;
     this.#state.records.set(recordKey, structuredClone(record));
@@ -54,6 +60,20 @@ export class MemoryPartnerPersistence implements PartnerPersistence {
     if (ifTargetLfdi !== undefined && (existing?.recordType !== 'assignment' || existing.targetLfdi !== ifTargetLfdi)) return false;
     this.#state.records.delete(recordKey);
     return true;
+  }
+
+  async deleteUnassignedProgram(program: ProgramRecord): Promise<boolean> {
+    const recordKey = key(program.connectionId, 'program', program.id);
+    if (this.#state.records.has(key(program.connectionId, 'assignment', program.id))
+      || !isDeepStrictEqual(this.#state.records.get(recordKey), program)) return false;
+    return this.#state.records.delete(recordKey);
+  }
+
+  async deleteProgramControl(control: ControlRecord): Promise<void> {
+    const recordKey = key(control.connectionId, 'control', control.id);
+    const current = this.#state.records.get(recordKey);
+    if (current?.recordType === 'control' && current.programId === control.programId
+      && current.programToken === control.programToken) this.#state.records.delete(recordKey);
   }
 
   async createConnectionWithIdentity(

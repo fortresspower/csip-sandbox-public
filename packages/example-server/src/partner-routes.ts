@@ -14,7 +14,7 @@ import {
   type DERControlBase,
   type ReadingType,
 } from '@fortress-csip/protocol';
-import { PartnerDomain, opaqueToken } from './partner-domain.js';
+import { PartnerDomain, belongsToProgram, opaqueToken } from './partner-domain.js';
 import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord, StoredSetting } from './persistence/port.js';
 
 /** postRate advertised on client-registered MirrorUsagePoints. */
@@ -107,7 +107,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
   router.get('/r/:programToken/controls', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const program = await requireProgramToken(domain, connectionId, request.params.programToken);
-    const controls = await domain.publishedControls(connectionId, program.id);
+    const controls = await domain.publishedControls(connectionId, program);
     const items = controls.map(control => serializeDERControl(controlValue(control, program), { listItem: true }));
     sendXml(response, listDocument(request, 'DERControlList', items, 30));
   }));
@@ -115,7 +115,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
   router.get('/r/:programToken/controls/:controlToken', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const program = await requireProgramToken(domain, connectionId, request.params.programToken);
-    const controls = await domain.publishedControls(connectionId, program.id);
+    const controls = await domain.publishedControls(connectionId, program);
     const control = controls.find(item => opaqueToken('control', connectionId, item.id) === request.params.controlToken);
     if (!control) throw httpError(404, 'DERControl not found');
     sendXml(response, serializeDERControl(controlValue(control, program)));
@@ -137,7 +137,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
     const token = request.params.curveToken;
     const curve = program.defaultControl?.curve?.token === token
       ? program.defaultControl.curve
-      : (await domain.publishedControls(connectionId, program.id)).find(control => control.curve?.token === token)?.curve;
+      : (await domain.publishedControls(connectionId, program)).find(control => control.curve?.token === token)?.curve;
     if (!curve) throw httpError(404, 'DERCurve not found');
     sendXml(response, serializeDERCurve({ ...curve, href: curveHref(program, token) }));
   }));
@@ -151,7 +151,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
       domain.device(connectionId, parsed.endDeviceLFDI),
       domain.persistence().get<ControlRecord>(connectionId, 'control', parsed.subject),
     ]);
-    if (!device || !control || control.programId !== program.id) throw httpError(422, 'response does not match this connection, device, and program');
+    if (!device || !control || !belongsToProgram(control, program)) throw httpError(422, 'response does not match this connection, device, and program');
     const stored = await domain.recordExchange({
       connectionId,
       recordType: 'response',
@@ -161,7 +161,7 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
       subject: parsed.subject,
       xml: body,
     });
-    if (parsed.status >= 3 && parsed.status !== 11) await domain.completeControl(connectionId, parsed.subject);
+    if (parsed.status >= 3 && parsed.status !== 11) await domain.completeControl(connectionId, control);
     response.setHeader('Location', `/sep2/r/${program.token}/responses/${stored.id}`);
     response.status(201).end();
   }));

@@ -60,6 +60,7 @@ export interface ProgramRecord extends PersistedRecord {
 
 export interface ControlRecord extends PersistedRecord, StoredSetting {
   recordType: 'control';
+  programToken?: string;
   programId: string;
   mRID: string;
   creationTime: number;
@@ -114,7 +115,8 @@ export type PartnerRecord =
 
 export interface PutOptions {
   ifAbsent?: boolean;
-  ifMatches?: ControlRecord;
+  ifMatches?: ControlRecord | ProgramRecord;
+  ifProgram?: ProgramRecord;
 }
 
 export interface PartnerPersistence {
@@ -122,6 +124,8 @@ export interface PartnerPersistence {
   list<T extends PartnerRecord>(connectionId: string, recordType: T['recordType']): Promise<T[]>;
   put(record: PartnerRecord, options?: PutOptions): Promise<boolean>;
   delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean>;
+  deleteUnassignedProgram(program: ProgramRecord): Promise<boolean>;
+  deleteProgramControl(control: ControlRecord): Promise<void>;
   createConnectionWithIdentity(connection: ConnectionRecord, identity: ConnectionIdentityRecord): Promise<boolean>;
   authorizeConnectionIdentity(identity: ConnectionIdentityRecord): Promise<boolean>;
   revokeConnectionIdentity(connectionId: string, aggregatorLfdi: string): Promise<void>;

@@ -113,7 +113,7 @@ export async function runAdminCommand(domain: PartnerDomain, argv: string[], out
     ...identity,
     start: integer(flags.start ?? String(now), 'start'),
     duration: integer(flags.duration ?? '300', 'duration'),
-    ...(mode === 'fixed-w' ? { opModFixedW: number(flags[mode], mode) } : gridSetting(mode, flags[mode])),
+    ...(mode === 'fixed-w' ? { opModFixedW: number(required(flags, mode), mode) } : gridSetting(mode, flags[mode])),
   });
   output({ ...identity, start: control.start, duration: control.duration });
 }
@@ -163,7 +163,7 @@ function required(flags: Record<string, string>, name: string): string {
 
 function number(value: string, name: string): number {
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) throw new Error(`--${name} must be finite`);
+  if (!value.trim() || !Number.isFinite(parsed)) throw new Error(`--${name} must be finite`);
   return parsed;
 }
 
