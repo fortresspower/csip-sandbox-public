@@ -7,6 +7,20 @@ const AGGREGATOR = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const DEVICE = '1111111111111111111111111111111111111111';
 
 describe('server-admin command layer', () => {
+  it('keeps recovery separate from intentional removal when no orphaned controls remain', async () => {
+    const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence() });
+    await domain.createConnection('test', AGGREGATOR);
+    const program = await domain.createProgram('test', 'grid', 'AA00');
+    const run = (action: string) => runAdminCommand(domain, [
+      'program', action, '--connection', 'test', '--program', 'grid',
+    ], () => {});
+    await run('recover');
+    expect(await domain.programs('test')).toEqual([program]);
+    await run('remove');
+    await run('recover');
+    expect(await domain.programs('test')).toEqual([]);
+  });
+
   it('rotates an existing connection to a replacement certificate identity', async () => {
     const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence(), now: () => 1_000 });
     await domain.createConnection('partner-a', AGGREGATOR);

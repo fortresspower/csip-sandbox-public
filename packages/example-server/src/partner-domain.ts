@@ -210,21 +210,21 @@ export class PartnerDomain {
     }
   }
 
-  async removeProgram(connectionId: string, programId: string): Promise<boolean> {
-    const program = await this.#persistence.get<ProgramRecord>(connectionId, 'program', programId);
-    const controls = (await this.controls(connectionId)).filter(control => control.programId === programId);
-    const leftovers = controls.filter(control => !program || !belongsToProgram(control, program));
-    if (leftovers.length) {
-      const current = await this.#persistence.get<ProgramRecord>(connectionId, 'program', programId);
-      for (const control of leftovers) {
-        if (!current || !belongsToProgram(control, current)) await this.#persistence.deleteProgramControl(control);
-      }
-      return !current;
+  async recoverProgramControls(connectionId: string, programId: string): Promise<void> {
+    const controls = await this.controls(connectionId);
+    const current = await this.#persistence.get<ProgramRecord>(connectionId, 'program', programId);
+    for (const control of controls) {
+      if (control.programId !== programId || (current && belongsToProgram(control, current))) continue;
+      await this.#persistence.deleteProgramControl(control);
     }
-    if (!program) throw new Error(`program ${programId} does not exist on connection ${connectionId}`);
+  }
+
+  async removeProgram(connectionId: string, programId: string): Promise<boolean> {
+    const program = await this.#requireProgram(connectionId, programId);
     if (await this.#persistence.get(connectionId, 'assignment', programId)) {
       throw new Error('remove the assignment before removing the program');
     }
+    const controls = await this.controls(connectionId, program);
     const now = this.#now();
     for (const control of controls) {
       if (control.responseRequired === '00') continue;

@@ -175,12 +175,37 @@ for (const [name, factory] of [
         await restarted.publishControl({ ...event, mRID: 'new' });
       }
       const programs = await restarted.programs('test');
-      expect(await restarted.removeProgram('test', 'grid')).toBe(!replacement);
+      await restarted.recoverProgramControls('test', 'grid');
+      await restarted.recoverProgramControls('test', 'grid');
       expect(await restarted.programs('test')).toEqual(programs);
       expect((await restarted.controls('test')).map(control => control.mRID)).toEqual(replacement ? ['new'] : []);
       expect(await restarted.retainedResponseTarget('test', original.token, 'old')).toEqual(target);
       if (!replacement) await restarted.createProgram('test', 'grid', 'AA00');
       await expect(restarted.publishControl({ ...event, mRID: 'old' })).resolves.toMatchObject({ mRID: 'old' });
+    });
+
+    it('preserves a replacement after the last control deletion loses its acknowledgement', async () => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      const original = await domain.createProgram('test', 'grid', 'AA00');
+      const event = { connectionId: 'test', programId: 'grid', mRID: 'event', start: 100, duration: 60, opModFixedW: 0 };
+      await domain.publishControl(event);
+      const remove = pair.first.deleteProgramControl.bind(pair.first);
+      vi.spyOn(pair.first, 'deleteProgramControl').mockImplementationOnce(async control => {
+        await remove(control);
+        throw new Error('acknowledgement lost');
+      });
+      await expect(domain.removeProgram('test', 'grid')).rejects.toThrow(/acknowledgement lost/);
+      const restarted = new PartnerDomain({ persistence: pair.restart(), now });
+      const replacement = await restarted.createProgram('test', 'grid', 'AA00');
+      const current = await restarted.publishControl(event);
+      await restarted.recoverProgramControls('test', 'grid');
+      expect(await restarted.programs('test')).toMatchObject([replacement]);
+      expect(await restarted.publishedControls('test', 'grid')).toEqual([current]);
+      expect(await restarted.retainedResponseTarget('test', original.token, 'event')).toBeDefined();
+      expect(await restarted.retainedResponseTarget('test', replacement.token, 'event')).toBeUndefined();
     });
 
     it('requires a fresh cleanup snapshot if a control is published during removal', async () => {

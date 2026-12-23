@@ -16,6 +16,7 @@ const options: Record<string, string[]> = {
   'device list': [],
   'program create': ['program', 'mrid', 'primacy'],
   'program remove': ['program'],
+  'program recover': ['program'],
   'assignment move': ['program', 'device-token'],
   'assignment remove': ['program', 'device-token'],
   'control publish': ['program', 'mrid', 'start', 'duration', 'fixed-w', ...gridModes],
@@ -88,6 +89,10 @@ export async function runAdminCommand(domain: PartnerDomain, argv: string[], out
   }
   const connectionId = required(flags, 'connection');
   const programId = required(flags, 'program');
+  if (resource === 'program' && action === 'recover') {
+    await domain.recoverProgramControls(connectionId, programId);
+    return output({ connectionId, programId, cleanupComplete: true });
+  }
   if (resource === 'program' && action === 'remove') {
     const removed = await domain.removeProgram(connectionId, programId);
     return output({ connectionId, programId, removed });
@@ -183,6 +188,8 @@ function usage(): string {
     '  server-admin device list --connection ID',
     '  server-admin assignment move|remove --connection ID --program ID --device-token TOKEN',
     '  server-admin program remove --connection ID --program ID  (unassign first)',
+    '  server-admin program recover --connection ID --program ID  (clean up orphaned controls only)',
+    'If removal may have succeeded, use program recover. Repeating program remove can delete a replacement program.',
     '  server-admin control publish --connection ID --program ID --mrid MRID [--start EPOCH] [--duration 1..900] MODE',
     '  server-admin control cancel --connection ID --program ID --mrid MRID',
     '  server-admin default publish --connection ID --program ID --mrid MRID MODE',
