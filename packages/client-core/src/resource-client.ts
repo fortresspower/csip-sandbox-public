@@ -238,7 +238,12 @@ export class ResourceClient {
 
   /** POSTs one current reading to a registered MirrorUsagePoint. The update must return 204. */
   async postMirrorMeterReading(href: string, meterReading: CsipMirrorMeterReading): Promise<CsipResponse> {
-    const response = await this.#transport.post(href, serializeMirrorMeterReading(meterReading, { schemaOrder: true }));
+    let response: CsipResponse;
+    try {
+      response = await this.#transport.post(href, serializeMirrorMeterReading(meterReading, { schemaOrder: true }));
+    } finally {
+      await this.#store.removeResource(this.canonicalHref(href));
+    }
     if (response.status !== 204) {
       throw new CsipProtocolError(
         `MirrorMeterReading update at ${this.canonicalHref(href)} returned ${response.status}, not 204`,
@@ -270,7 +275,20 @@ export class ResourceClient {
   }
 
   async putDerStatus(href: string, status: CsipDerStatus, options: DerStatusOptions = {}): Promise<CsipResponse> {
-    return this.#transport.put(href, serializeDERStatus(status, options));
+    let response: CsipResponse;
+    try {
+      response = await this.#transport.put(href, serializeDERStatus(status, options));
+    } finally {
+      await this.#store.removeResource(this.canonicalHref(href));
+    }
+    if (options.encoding === 'standard' && response.status !== 204) {
+      throw new CsipProtocolError(
+        `DERStatus update at ${this.canonicalHref(href)} returned ${response.status}, not 204`,
+        response.status,
+        response.body,
+      );
+    }
+    return response;
   }
 
   async putDerCapability(href: string, capability: CsipDerCapability): Promise<CsipResponse> {

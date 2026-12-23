@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CsipDiscoveryError,
   CsipRetryableServerError,
   MemorySessionStore,
   ResourceClient,
@@ -19,7 +20,7 @@ const DESCRIPTIONS: Record<TelemetryMeterField, string> = {
   frequencyHz: 'Frequency',
   voltageV: 'Phase A-to-neutral voltage',
 };
-const EXPECTED_TYPES: Record<TelemetryMeterField, { uom: number; powerOfTenMultiplier: number; phase?: number }> = {
+const EXPECTED_TYPES: Record<TelemetryMeterField, { uom: 38 | 63 | 33 | 29; powerOfTenMultiplier: number; phase?: number }> = {
   activePowerW: { uom: 38, powerOfTenMultiplier: 0 },
   reactivePowerVar: { uom: 63, powerOfTenMultiplier: 0 },
   frequencyHz: { uom: 33, powerOfTenMultiplier: -2 },
@@ -48,6 +49,68 @@ async function discover(publisher: TelemetryPublisher): Promise<TelemetryProfile
 }
 
 describe('per-reading-type MirrorUsagePoint registration', () => {
+  it('rejects noncanonical identities before deriving either mRID', () => {
+    for (const lfdi of ['A'.repeat(40), 'invalid']) {
+      expect(() => telemetryReadingIdentity(lfdi, 'activePowerW')).toThrow(CsipDiscoveryError);
+    }
+  });
+
+  it('recovers a duplicate 204 only after rereading the hidden definition', async () => {
+    const transport = server();
+    transport.duplicateStatus = 204;
+    const first = await discover(publisherFor(transport, () => ({ timestamp: T0 })));
+    transport.hiddenFromList.add(first.readingRoutes![0].usagePointMrid);
+    const again = await discover(publisherFor(transport, () => ({ timestamp: T0 })));
+    expect(transport.registrations().at(-1)?.status).toBe(204);
+    expect(again.readingRoutes).toEqual(first.readingRoutes);
+  });
+
+  it('refreshes both resources with fixed ETags and requires 204 only for standard status', async () => {
+    const transport = server();
+    transport.fixedEtag = '"fixed"';
+    const resources = new ResourceClient({ transport, store: new MemorySessionStore() });
+    const profile = await discover(publisherFor(transport, () => ({ timestamp: T0 })));
+    const route = profile.readingRoutes![0];
+    expect((await resources.mirrorUsagePoint(route.href)).MirrorMeterReadings).toHaveLength(0);
+    await resources.postMirrorMeterReading(route.href, {
+      mRID: route.readingMrid, ReadingType: EXPECTED_TYPES[route.field],
+      Reading: { timePeriod: { start: T0, duration: 0 }, value: 7 },
+    });
+    expect((await resources.mirrorUsagePoint(route.href)).MirrorMeterReadings[0].Reading.value).toBe(7);
+    const href = profile.derStatusHref!;
+    await resources.putDerStatus(href, { readingTime: 1 });
+    expect((await resources.derStatus(href)).readingTime).toBe(1);
+    transport.updateStatus = 200;
+    await expect(resources.putDerStatus(href, { readingTime: 2 }, { encoding: 'standard' }))
+      .rejects.toMatchObject({ status: 200 });
+    expect((await resources.derStatus(href)).readingTime).toBe(2);
+    await expect(resources.putDerStatus(href, { readingTime: 3 })).resolves.toMatchObject({ status: 200 });
+    expect((await resources.derStatus(href)).readingTime).toBe(3);
+  });
+
+  it('skips source reads between reading deadlines when no standard destination exists', async () => {
+    let reads = 0;
+    let clock = T0;
+    const publisher = publisherFor(server(), () => ({ timestamp: clock, activePowerW: ++reads }), () => clock);
+    const profile = await discover(publisher);
+    delete profile.derStatusHref;
+    profile.intervalSeconds = 1;
+    await publisher.runDue([profile]);
+    clock++;
+    await publisher.runDue([profile]);
+    expect(reads).toBe(1);
+  });
+
+  it('quarantines readings outside Int48 after scaling', async () => {
+    for (const frequencyHz of [2 ** 47 / 100, (-(2 ** 47) - 1) / 100]) {
+      const transport = server();
+      const publisher = publisherFor(transport, () => ({ timestamp: T0, frequencyHz }));
+      const result = await publisher.runDue([await discover(publisher)]);
+      expect(result).toMatchObject({ queued: 0, quarantined: 1 });
+      expect(transport.updates()).toHaveLength(0);
+    }
+  });
+
   it('registers four reading types once, survives rediscovery and reconnect, and publishes each on its own Location', async () => {
     const transport = server();
     let clock = T0;

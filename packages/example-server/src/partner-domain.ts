@@ -174,6 +174,11 @@ export class PartnerDomain {
     await Promise.all(assignments
       .filter((assignment) => assignment.targetLfdi === lFDI)
       .map((assignment) => this.#persistence.delete(connectionId, 'assignment', assignment.id)));
+    const mirrors = await this.mirrors(connectionId);
+    await Promise.all(mirrors
+      .filter((mirror) => mirror.deviceLfdi === lFDI)
+      .map((mirror) => this.#persistence.delete(connectionId, 'mirror', mirror.id)));
+    await this.#persistence.delete(connectionId, 'der-status', lFDI);
     await this.#persistence.delete(connectionId, 'device', lFDI);
   }
 

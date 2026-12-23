@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  checkedReadingValue,
   Uom,
 } from '@fortress-csip/protocol';
 import { CsipError, CsipProtocolError } from './types.js';
@@ -78,6 +79,7 @@ export function telemetryReadingIdentity(
   lFDI: string,
   field: TelemetryMeterField,
 ): { usagePointMrid: string; readingMrid: string } {
+  if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError(`eligible telemetry LFDI is invalid: ${lFDI}`);
   const mrid = (part: string): string => createHash('sha256')
     .update(`csip-reading-route\0${lFDI}\0${field}\0${part}`)
     .digest('hex')
@@ -190,7 +192,6 @@ export class TelemetryPublisher {
     // pre-provisioned standard MirrorUsagePoint look ambiguous.
     const ownedMrids = new Set<string>();
     for (const lFDI of eligibleLFDIs) {
-      if (!isCanonicalLfdi(lFDI)) continue;
       for (const field of TELEMETRY_METER_FIELDS) ownedMrids.add(telemetryReadingIdentity(lFDI, field).usagePointMrid);
     }
     interface UsagePointRoute {
@@ -240,7 +241,6 @@ export class TelemetryPublisher {
     }
     const discovered = await mapConcurrent([...eligibleLFDIs], this.#concurrency, async (lFDI) => {
       throwIfAborted(options.signal);
-      if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError(`eligible telemetry LFDI is invalid: ${lFDI}`);
       const device = devicesByLfdi.get(lFDI);
       if (!device) throw new CsipDiscoveryError(`telemetry requires one EndDevice for LFDI ${lFDI}`);
       const routes = usagePointsByLfdi.get(lFDI);
@@ -290,10 +290,8 @@ export class TelemetryPublisher {
               location: await this.#resources.registerMirrorUsagePoint(usagePointListHref, readingDefinition(lFDI, field)),
             });
           } catch (error) {
-            // A lost response (retryable failure) or a conflict (409) may mean the definition exists:
-            // the reread below decides. Any other answer from the server is final and is not masked.
             const lookup = (error instanceof CsipError && error.retryable)
-              || (error instanceof CsipProtocolError && error.status === 409);
+              || (error instanceof CsipProtocolError && (error.status === 204 || error.status === 409));
             if (!lookup) throw error;
             registrations.push({ field, error });
           }
@@ -428,7 +426,8 @@ export class TelemetryPublisher {
         const now = this.#now();
         const standardKey = `${profile.lFDI}:standard`;
         const extensionKey = `${profile.lFDI}:extensions`;
-        const standardDue = this.#isRunDue(standardKey, now, profile.intervalSeconds);
+        const standardDue = (profile.standardMupHref !== undefined || profile.derStatusHref !== undefined
+          || profile.derCapabilityHref !== undefined) && this.#isRunDue(standardKey, now, profile.intervalSeconds);
         const extensionsDue = profile.extensionMupHref !== undefined
           && this.#isRunDue(extensionKey, now, profile.extensionIntervalSeconds ?? MIN_TELEMETRY_INTERVAL_SECONDS);
         const readings = new Set<TelemetryMeterField>();
@@ -655,7 +654,7 @@ function validateSample(sample: TelemetrySample): TelemetrySample {
       }
     }
     // String6 in the schema: truncating would send a status the device never reported.
-    if (manufacturerStatus !== undefined && (typeof manufacturerStatus !== 'string' || manufacturerStatus.length > 6)) {
+    if (manufacturerStatus !== undefined && (typeof manufacturerStatus !== 'string' || [...manufacturerStatus].length > 6)) {
       throw new Error('status.manufacturerStatus must be a string of at most 6 characters');
     }
   }
@@ -711,7 +710,7 @@ function buildJobs(profile: TelemetryProfile, sample: TelemetrySample, lanes: Te
         ReadingType: readingType,
         Reading: {
           timePeriod: { start: time, duration: 0 },
-          value: Math.round(value * 10 ** -(readingType.powerOfTenMultiplier ?? 0)),
+          value: checkedReadingValue(Math.round(value * 10 ** -(readingType.powerOfTenMultiplier ?? 0))),
         },
       },
     });
@@ -815,8 +814,9 @@ function statusPayload(sample: TelemetrySample, encoding: CsipDerStatusEncoding)
   const original = <T>(value: T) => standard ? { dateTime, value } : { value };
   const stamped = <T>(value: T) => ({ dateTime, value });
   if (standard) {
-    // Bit fields: an unsigned integer is the only value with a faithful HexBinary encoding.
-    for (const [field, octets] of [['connectionStatus', 1], ['storageConnectionStatus', 1], ['alarms', 4]] as const) {
+    for (const [field, octets] of [
+      ['operationalMode', 1], ['connectionStatus', 1], ['storageConnectionStatus', 1], ['alarms', 4],
+    ] as const) {
       const value = status[field];
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value >= 2 ** (8 * octets))) {
         throw new Error(`status.${field} must be an unsigned ${8 * octets}-bit integer for the standard encoding`);

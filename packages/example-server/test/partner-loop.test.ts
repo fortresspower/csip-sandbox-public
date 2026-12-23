@@ -315,6 +315,11 @@ describe('production-shaped partner loop', () => {
     await expect(resources.registerMirrorUsagePoint(listHref, { ...conflicting, deviceLFDI: DEVICE_ALPHA }))
       .rejects.toThrow(/returned 204, not 201/);
     expect(await domain.mirrors('partner-a')).toHaveLength(4);
+    await domain.deleteDevice('partner-a', DEVICE_ALPHA);
+    expect(await domain.mirrors('partner-a')).toHaveLength(0);
+    await expect(resources.mirrorUsagePoint(profile.readingRoutes![0].href)).rejects.toMatchObject({ status: 404 });
+    await domain.registerDevice('partner-a', DEVICE_ALPHA);
+    expect(await domain.derStatus('partner-a', DEVICE_ALPHA)).toBeUndefined();
     transport.close();
   });
 

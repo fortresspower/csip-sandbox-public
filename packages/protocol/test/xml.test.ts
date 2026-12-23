@@ -203,7 +203,7 @@ describe('xml', () => {
         readingTime: 1_725_000_100,
         manufacturerStatus: { dateTime: 1_725_000_093, value: 'OK' },
         storageModeStatus: { dateTime: 1_725_000_096, value: 2 },
-        genConnectStatus: { value: 1 },
+        genConnectStatus: { dateTime: 1_725_000_090, value: 1 },
       };
       for (const encoding of ['legacy', 'standard'] as const) {
         for (const status of [every, { readingTime: 7 }, some]) {
@@ -211,6 +211,23 @@ describe('xml', () => {
         }
       }
       expect(elementOrder(serializeDERStatus({ readingTime: 7 }, { encoding: 'standard' }))).toEqual(['readingTime']);
+    });
+
+    it('requires timestamps and schema-valid values for standard status elements', () => {
+      for (const [field, element] of Object.entries(every)) {
+        if (typeof element === 'number' || !('dateTime' in element)) continue;
+        const status = { ...every, [field]: { value: element.value } };
+        expect(() => serializeDERStatus(status, { encoding: 'standard' })).toThrow(/dateTime/);
+        expect(() => serializeDERStatus(status)).not.toThrow();
+      }
+      for (const [field, value] of [
+        ['operationalModeStatus', 256], ['storageModeStatus', -1], ['localControlModeStatus', 1.5],
+        ['inverterStatus', 256], ['stateOfChargeStatus', 10001], ['stateOfChargeStatus', -1],
+        ['manufacturerStatus', '1234567'],
+      ] as const) {
+        const status = { ...every, [field]: { dateTime: 1, value } };
+        expect(() => serializeDERStatus(status, { encoding: 'standard' })).toThrow(field);
+      }
     });
 
     it('emits the IEEE 2030.5-2018 element order, dateTime before value, and HexBinary bit fields in the standard encoding', () => {
@@ -221,7 +238,7 @@ describe('xml', () => {
       expect(xml).toContain('<storConnectStatus>\n    <dateTime>1725000097</dateTime>\n    <value>07</value>');
       expect(xml).toContain('<stateOfChargeStatus>\n    <dateTime>1725000095</dateTime>\n    <value>5730</value>');
       expect(xml).toContain('<value>E&lt;&amp;&gt;12</value>');
-      expect(() => serializeDERStatus({ readingTime: 1, genConnectStatus: { value: 256 } }, { encoding: 'standard' }))
+      expect(() => serializeDERStatus({ readingTime: 1, genConnectStatus: { dateTime: 1, value: 256 } }, { encoding: 'standard' }))
         .toThrow(/HexBinary8/);
       expect(() => parseDERStatus(xml.replace('<value>1B</value>', '<value>1G</value>'), { encoding: 'standard' }))
         .toThrow(/HexBinary8/);

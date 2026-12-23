@@ -213,6 +213,13 @@ function readingTypeInner(type: ReadingType, schemaOrder: boolean): RawRecord {
   };
 }
 
+export function checkedReadingValue(value: number): number {
+  if (!Number.isInteger(value) || value < -(2 ** 47) || value >= 2 ** 47) {
+    throw new Error('Reading.value must fit Int48');
+  }
+  return value;
+}
+
 function mmrInner(
   meterReading: MirrorMeterReading | MirrorMeterReadingDefinition,
   options: MirrorXmlOptions = {},
@@ -224,7 +231,7 @@ function mmrInner(
       timePeriod: schemaOrder
         ? { duration: reading.timePeriod.duration, start: reading.timePeriod.start }
         : { start: reading.timePeriod.start, duration: reading.timePeriod.duration },
-      value: reading.value,
+      value: schemaOrder ? checkedReadingValue(reading.value) : reading.value,
     },
   };
   const readingType = readingTypeInner(meterReading.ReadingType, schemaOrder);
@@ -568,6 +575,27 @@ function parseHexBinary(value: unknown, field: string, octets: number): number {
   return Number.parseInt(raw, 16);
 }
 
+function validateStandardStatus(status: DERStatus): void {
+  for (const field of [
+    'genConnectStatus', 'inverterStatus', 'localControlModeStatus', 'manufacturerStatus',
+    'operationalModeStatus', 'stateOfChargeStatus', 'storageModeStatus', 'storConnectStatus',
+  ] as const) {
+    const element = status[field];
+    if (element === undefined) continue;
+    if (!Number.isSafeInteger(element.dateTime)) throw new Error(`${field}.dateTime is required and must be an integer`);
+    if (field === 'genConnectStatus' || field === 'storConnectStatus') continue;
+    const { value } = element;
+    if (field === 'manufacturerStatus') {
+      if (typeof value !== 'string' || [...value].length > 6) throw new Error(`${field}.value must be String6`);
+    } else {
+      const max = field === 'stateOfChargeStatus' ? 10000 : 255;
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > max) {
+        throw new Error(`${field}.value must be an integer between 0 and ${max}`);
+      }
+    }
+  }
+}
+
 function statusElement<T>(status: StatusValue<T>, value: unknown = status.value): RawRecord {
   return { ...(status.dateTime !== undefined ? { dateTime: status.dateTime } : {}), value };
 }
@@ -587,6 +615,7 @@ export function serializeDERStatus(status: DERStatus, options: DERStatusXmlOptio
     ...optional('manufacturerStatus', () => statusElement(status.manufacturerStatus!)),
   };
   if (options.encoding === 'standard') {
+    validateStandardStatus(status);
     const connect = (field: 'genConnectStatus' | 'storConnectStatus') => optional(field, () =>
       statusElement(status[field]!, hexBinary(status[field]!.value, 1, `${field}.value`)));
     return xmlDocument('DERStatus', {

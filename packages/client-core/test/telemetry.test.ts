@@ -657,6 +657,9 @@ describe('telemetry publication', () => {
         [{ manufacturerStatus: 'TOO-LONG' }, 'legacy', /manufacturerStatus/],
         [{ storageModeStatus: 1.5 }, 'legacy', /storageModeStatus/],
         [{ localControlModeStatus: 256 }, 'standard', /localControlModeStatus/],
+        [{ operationalMode: 1.5 }, 'standard', /operationalMode/],
+        [{ operationalMode: -1 }, 'standard', /operationalMode/],
+        [{ operationalMode: 256 }, 'standard', /operationalMode/],
         [{ connectionStatus: 1.5 }, 'standard', /connectionStatus/],
         [{ alarms: -1 }, 'standard', /alarms/],
       ];

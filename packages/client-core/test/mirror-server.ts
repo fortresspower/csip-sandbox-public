@@ -47,6 +47,8 @@ export class MirrorServer implements CsipTransport {
   fixedEtag?: string;
   /** Response status for reading updates. */
   updateStatus = 204;
+  duplicateStatus = 409;
+  readonly statuses = new Map<string, string>();
   #next = 1;
 
   request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', href: string, options: CsipRequestOptions = {}): Promise<CsipResponse> {
@@ -97,7 +99,10 @@ export class MirrorServer implements CsipTransport {
       mirror.latest.set(reading.mRID, reading);
       return { status: this.updateStatus, headers: {}, body: '' };
     }
-    if (method === 'PUT') return { status: 204, headers: {}, body: '' };
+    if (method === 'PUT') {
+      this.statuses.set(path, options.body!);
+      return { status: this.updateStatus, headers: {}, body: '' };
+    }
     if (method === 'POST' && path.startsWith('/provisioned/')) return { status: 201, headers: {}, body: '' };
     throw new Error(`unexpected ${method} ${path}`);
   }
@@ -109,6 +114,7 @@ export class MirrorServer implements CsipTransport {
     if (fault === 'fail-before-create') throw new CsipRetryableServerError('POST', '/graph/mups', 503, 'unavailable');
     if (fault === 'reject') throw new CsipProtocolError('POST /graph/mups failed with status 400', 400, 'rejected');
     const existing = this.mirrors.find((mirror) => mirror.usagePoint.mRID === usagePoint.mRID);
+    if (existing && this.duplicateStatus === 204) return { status: 204, headers: { location: existing.href }, body: '' };
     if (existing || fault === 'conflict') throw new CsipProtocolError('POST /graph/mups failed with status 409', 409, 'exists');
     const href = `/graph/mups/${this.#next++}`;
     const postRate = this.postRates.get(usagePoint.description ?? '');
@@ -121,6 +127,7 @@ export class MirrorServer implements CsipTransport {
   }
 
   #document(path: string): string {
+    if (this.statuses.has(path)) return this.statuses.get(path)!;
     if (path === '/graph/capability') {
       return `<DeviceCapability xmlns="${NS}" pollRate="30"><EndDeviceListLink href="/graph/devices"/>`
         + '<MirrorUsagePointListLink href="/graph/mups"/></DeviceCapability>';
