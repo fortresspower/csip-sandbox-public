@@ -903,6 +903,10 @@ function activeReadingRoutes(profiles: readonly TelemetryProfile[]): ActiveReadi
   const hrefs = new Set<string>();
   for (const profile of profiles) {
     for (const route of profile.readingRoutes ?? []) {
+      const expected = telemetryReadingIdentity(profile.lFDI, route.field);
+      if (route.usagePointMrid !== expected.usagePointMrid || route.readingMrid !== expected.readingMrid) {
+        throw new CsipDiscoveryError(`telemetry reading route does not match device and field: ${route.field}`);
+      }
       hrefs.add(route.href);
       routes.add(readingRouteKey(profile.lFDI, route.href, route.readingMrid));
     }

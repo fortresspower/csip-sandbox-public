@@ -4,6 +4,7 @@ import request from 'supertest';
 import {
   AssignmentDiscovery,
   createCsipTransport,
+  CsipDiscoveryError,
   CsipSession,
   EndDeviceEnrollment,
   MemorySessionStore,
@@ -231,6 +232,43 @@ describe('production-shaped partner loop', () => {
     expect(response.text).not.toContain('secret-name');
     expect(logged).toHaveBeenCalledWith(expect.stringContaining('"category":"persistence_throttled"'));
     logged.mockRestore();
+  });
+
+  it.each(['publish', 'runDue'] as const)('%s rejects another device’s reading routes before posting', async (method) => {
+    const clock = 1_725_000_000;
+    const persistence = new MemoryPartnerPersistence({ now: () => clock });
+    const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'partner-a', now: () => clock });
+    await domain.createConnection('partner-a', AGGREGATOR);
+    await domain.registerDevice('partner-a', DEVICE_ALPHA);
+    await domain.registerDevice('partner-a', DEVICE_BETA);
+    const server = await listen(app);
+    const transport = createCsipTransport({
+      baseUrl: `http://localhost:${(server.address() as { port: number }).port}`,
+      environment: 'local-test',
+      resolveDns: async () => ['127.0.0.1'],
+    });
+    const resources = new ResourceClient({ transport, store: new MemorySessionStore() });
+    try {
+      const telemetry = new TelemetryPublisher({
+        resources,
+        source: { async read(lFDI) { return { timestamp: clock, activePowerW: lFDI === DEVICE_BETA ? 42 : 9876 }; } },
+        now: () => clock,
+        staggerInitialRun: false,
+      });
+      const [alpha] = await telemetry.discover('/sep2/capability', new Set([DEVICE_ALPHA]), { registerReadingTypes: true });
+      const [beta] = await telemetry.discover('/sep2/capability', new Set([DEVICE_BETA]), { registerReadingTypes: true });
+      expect(await telemetry.publish(beta)).toMatchObject({ sent: 1 });
+      const mixed = { ...alpha, readingRoutes: beta.readingRoutes };
+      const post = vi.spyOn(transport, 'post');
+      const result = method === 'publish' ? telemetry.publish(mixed) : telemetry.runDue([mixed]);
+      await expect.soft(result).rejects.toThrow(CsipDiscoveryError);
+      const power = beta.readingRoutes!.find(({ field }) => field === 'activePowerW')!;
+      const point = await resources.mirrorUsagePoint(power.href);
+      expect(point.MirrorMeterReadings[0].Reading.value).toBe(42);
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      transport.close();
+    }
   });
 
   it('registers each reading type on its own Location and reads back published readings and the full DERStatus', async () => {
