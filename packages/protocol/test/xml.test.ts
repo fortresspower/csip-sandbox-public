@@ -213,6 +213,10 @@ describe('xml', () => {
       expect(elementOrder(serializeDERStatus({ readingTime: 7 }, { encoding: 'standard' }))).toEqual(['readingTime']);
     });
 
+    it.each([1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])('rejects invalid standard readingTime %s', (readingTime) => {
+      expect(() => serializeDERStatus({ readingTime }, { encoding: 'standard' })).toThrow(/readingTime/);
+    });
+
     it('requires timestamps and schema-valid values for standard status elements', () => {
       for (const [field, element] of Object.entries(every)) {
         if (typeof element === 'number' || !('dateTime' in element)) continue;

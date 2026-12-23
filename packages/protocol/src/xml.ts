@@ -576,6 +576,7 @@ function parseHexBinary(value: unknown, field: string, octets: number): number {
 }
 
 function validateStandardStatus(status: DERStatus): void {
+  if (!Number.isSafeInteger(status.readingTime)) throw new Error('readingTime is required and must be an integer');
   for (const field of [
     'genConnectStatus', 'inverterStatus', 'localControlModeStatus', 'manufacturerStatus',
     'operationalModeStatus', 'stateOfChargeStatus', 'storageModeStatus', 'storConnectStatus',

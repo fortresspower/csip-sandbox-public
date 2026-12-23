@@ -354,6 +354,48 @@ describe('per-reading-type MirrorUsagePoint registration', () => {
     })).rejects.toThrow(/reused by another MirrorUsagePoint/);
   });
 
+  it.each([4, 5, 6])('rejects maxQueue %i before routed discovery or publication', async (maxQueue) => {
+    const transport = server();
+    const profile = await discover(publisherFor(server(), () => ({ timestamp: T0 })));
+    let reads = 0;
+    const publisher = new TelemetryPublisher({
+      resources: new ResourceClient({ transport, store: new MemorySessionStore() }),
+      source: { async read() { reads++; return { timestamp: T0 }; } },
+      maxQueue,
+      staggerInitialRun: false,
+    });
+    const legacy = { lFDI: DEVICE_BETA, intervalSeconds: 300, rateClamped: false, derStatusHref: profile.derStatusHref };
+    await expect(discover(publisher)).rejects.toThrow(/maxQueue.*7/);
+    await expect(publisher.runDue([legacy, profile])).rejects.toThrow(CsipDiscoveryError);
+    await expect(publisher.publish(profile)).rejects.toThrow(CsipDiscoveryError);
+    expect(transport.requests).toHaveLength(0);
+    expect(reads).toBe(0);
+    await publisher.runDue([legacy]);
+    expect(reads).toBe(1);
+  });
+
+  it.each(['publish', 'runDue'] as const)('drops a pending reading when %s sees its Location reassigned', async (method) => {
+    const transport = server();
+    const publisher = publisherFor(transport, () => ({ timestamp: T0, activePowerW: 1 }));
+    const alpha = await discover(publisher);
+    const original = transport.post.bind(transport);
+    transport.post = async (href) => { throw new CsipRetryableServerError('POST', href, 503, 'unavailable'); };
+    expect(await publisher.publish(alpha)).toMatchObject({ retryableFailures: 1 });
+    transport.post = original;
+    const [beta] = await publisher.discover('/graph/capability', new Set([DEVICE_BETA]), { registerReadingTypes: true });
+    const old = transport.mirrorAt(new URL(alpha.readingRoutes![0].href).pathname)!;
+    const replacement = transport.mirrorAt(new URL(beta.readingRoutes![0].href).pathname)!;
+    transport.mirrors.splice(transport.mirrors.indexOf(old), 1);
+    replacement.href = old.href;
+    const [moved] = await publisher.discover('/graph/capability', new Set([DEVICE_BETA]), { registerReadingTypes: true });
+    const options = { eligibleLFDIs: new Set([DEVICE_ALPHA, DEVICE_BETA]) };
+    const result = method === 'publish' ? await publisher.publish(moved, options) : await publisher.runDue([moved], options);
+    expect(result).toMatchObject({ sent: 1, quarantined: 0 });
+    expect(transport.updates()).toHaveLength(1);
+    expect(transport.updates()[0].body).toContain(moved.readingRoutes![0].readingMrid);
+    expect(publisher.diagnostics().pending).toBe(0);
+  });
+
   it('requires 204 on reading updates and drops queued readings for obsolete routes', async () => {
     const transport = server();
     let clock = T0;

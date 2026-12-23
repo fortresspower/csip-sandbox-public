@@ -71,6 +71,7 @@ interface TelemetryLanes {
 /** Current reading routes of the profiles in one call; queued reading jobs for other routes are obsolete. */
 interface ActiveReadingRoutes {
   lFDIs: ReadonlySet<string>;
+  hrefs: ReadonlySet<string>;
   routes: ReadonlySet<string>;
 }
 
@@ -163,6 +164,12 @@ export class TelemetryPublisher {
     }
   }
 
+  #requireRoutedQueue(): void {
+    if (this.#maxQueue < MAX_JOBS_PER_ROUTED_PROFILE) {
+      throw new CsipDiscoveryError(`maxQueue must be at least ${MAX_JOBS_PER_ROUTED_PROFILE} for reading routes`);
+    }
+  }
+
   async discover(
     deviceCapabilityHref: string,
     eligibleLFDIs: ReadonlySet<string>,
@@ -172,6 +179,8 @@ export class TelemetryPublisher {
     if (eligibleLFDIs.size > this.#maxProfiles) {
       throw new CsipDiscoveryError(`telemetry discovery exceeded the ${this.#maxProfiles}-profile limit`);
     }
+    const register = options.registerReadingTypes === true;
+    if (register) this.#requireRoutedQueue();
     const fleet = options.snapshot
       ? this.#resources.requireEndDeviceFleet(deviceCapabilityHref, options.snapshot)
       : await this.#resources.endDeviceFleet(deviceCapabilityHref);
@@ -181,7 +190,6 @@ export class TelemetryPublisher {
     }
     const endDevices = fleet.endDevices;
     const usagePointListHref = capability.MirrorUsagePointListLink;
-    const register = options.registerReadingTypes === true;
     const usagePoints = await this.#resources.mirrorUsagePoints(usagePointListHref);
     const devicesByLfdi = new Map<string, (typeof endDevices)[number] | null>();
     for (const device of endDevices) {
@@ -409,16 +417,16 @@ export class TelemetryPublisher {
     if (profiles.length > this.#maxProfiles) {
       throw new CsipDiscoveryError(`telemetry publication exceeded the ${this.#maxProfiles}-profile limit`);
     }
+    const routed = profiles.some((profile) => profile.readingRoutes !== undefined);
+    if (routed) this.#requireRoutedQueue();
     const eligibleLFDIs = options.eligibleLFDIs ?? new Set(profiles.map(({ lFDI }) => lFDI));
     const publishOptions = { ...options, eligibleLFDIs };
     const active = activeReadingRoutes(profiles);
     const total = emptyResult();
     const attempted = new Set<string>();
     addResult(total, await this.#retryPending(attempted, publishOptions, active));
-    const jobsPerProfile = profiles.some((profile) => profile.readingRoutes !== undefined)
-      ? MAX_JOBS_PER_ROUTED_PROFILE
-      : MAX_JOBS_PER_PROFILE;
-    const batchSize = Math.min(this.#workBatchSize, Math.max(1, Math.floor(this.#maxQueue / jobsPerProfile)));
+    const jobsPerProfile = routed ? MAX_JOBS_PER_ROUTED_PROFILE : MAX_JOBS_PER_PROFILE;
+    const batchSize = Math.min(this.#workBatchSize, Math.floor(this.#maxQueue / jobsPerProfile));
     for (let offset = 0; offset < profiles.length; offset += batchSize) {
       throwIfAborted(options.signal);
       const batch = profiles.slice(offset, offset + batchSize);
@@ -478,6 +486,7 @@ export class TelemetryPublisher {
   }
 
   async publish(profile: TelemetryProfile, options: TelemetryPublishOptions = {}): Promise<TelemetryPublishResult> {
+    if (profile.readingRoutes !== undefined) this.#requireRoutedQueue();
     const readings = new Set((profile.readingRoutes ?? []).map(({ field }) => field));
     const queued = await this.#queue(profile, { standard: true, extensions: true, readings });
     const flushed = await this.#retryPending(new Set<string>(), {
@@ -558,7 +567,7 @@ export class TelemetryPublisher {
         // A reading queued for a route the current profiles no longer hold (reassignment or
         // re-registration) would land on an obsolete resource; it is dropped before any send.
         for (const [id, job] of this.#pending) {
-          if (job.kind === 'reading' && active.lFDIs.has(job.lFDI)
+          if (job.kind === 'reading' && (active.lFDIs.has(job.lFDI) || active.hrefs.has(job.href))
             && !active.routes.has(readingRouteKey(job.lFDI, job.href, job.payload.mRID))) {
             this.#pending.delete(id);
           }
@@ -896,8 +905,12 @@ function readingRouteKey(lFDI: string, href: string, readingMrid: string): strin
 
 function activeReadingRoutes(profiles: readonly TelemetryProfile[]): ActiveReadingRoutes {
   const routes = new Set<string>();
+  const hrefs = new Set<string>();
   for (const profile of profiles) {
-    for (const route of profile.readingRoutes ?? []) routes.add(readingRouteKey(profile.lFDI, route.href, route.readingMrid));
+    for (const route of profile.readingRoutes ?? []) {
+      hrefs.add(route.href);
+      routes.add(readingRouteKey(profile.lFDI, route.href, route.readingMrid));
+    }
   }
-  return { lFDIs: new Set(profiles.map(({ lFDI }) => lFDI)), routes };
+  return { lFDIs: new Set(profiles.map(({ lFDI }) => lFDI)), hrefs, routes };
 }
