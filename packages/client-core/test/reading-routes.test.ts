@@ -396,6 +396,39 @@ describe('per-reading-type MirrorUsagePoint registration', () => {
     expect(publisher.diagnostics().pending).toBe(0);
   });
 
+  it.each(['publish', 'runDue'] as const)('sends a completed sample once at a relocated Location via %s', async (method) => {
+    const transport = server();
+    const publisher = publisherFor(transport, () => ({ timestamp: T0, activePowerW: 1 }));
+    const profile = await discover(publisher);
+    expect(await publisher.publish(profile)).toMatchObject({ sent: 1 });
+    const mirror = transport.mirrorAt(new URL(profile.readingRoutes![0].href).pathname)!;
+    mirror.href += '-moved';
+    const moved = await discover(publisher);
+    const result = method === 'publish' ? await publisher.publish(moved) : await publisher.runDue([moved]);
+    expect(result).toMatchObject({ queued: 1, sent: 1 });
+    expect(await publisher.publish(moved)).toMatchObject({ queued: 0, sent: 0 });
+    expect(transport.updates().map(({ href }) => href)).toEqual([new URL(profile.readingRoutes![0].href).pathname, mirror.href]);
+  });
+
+  it('frees pending capacity before publishing the same sample to relocated routes', async () => {
+    const transport = server();
+    const publisher = new TelemetryPublisher({
+      resources: new ResourceClient({ transport, store: new MemorySessionStore() }),
+      source: { async read() { return { timestamp: T0, activePowerW: 1, reactivePowerVar: 2, frequencyHz: 60, voltageV: 240 }; } },
+      maxQueue: 7,
+    });
+    const profile = await discover(publisher);
+    const original = transport.post.bind(transport);
+    transport.post = async (href) => { throw new CsipRetryableServerError('POST', href, 503, 'unavailable'); };
+    expect(await publisher.publish(profile)).toMatchObject({ retryableFailures: 4 });
+    transport.post = original;
+    for (const mirror of transport.mirrors) mirror.href += '-moved';
+    const moved = await discover(publisher);
+    expect(await publisher.publish(moved)).toMatchObject({ queued: 4, sent: 4, backpressured: 0 });
+    expect(transport.updates().map(({ href }) => href).sort()).toEqual(transport.mirrors.map(({ href }) => href).sort());
+    expect(publisher.diagnostics().pending).toBe(0);
+  });
+
   it('requires 204 on reading updates and drops queued readings for obsolete routes', async () => {
     const transport = server();
     let clock = T0;

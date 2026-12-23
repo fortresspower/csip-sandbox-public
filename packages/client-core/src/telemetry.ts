@@ -487,12 +487,12 @@ export class TelemetryPublisher {
 
   async publish(profile: TelemetryProfile, options: TelemetryPublishOptions = {}): Promise<TelemetryPublishResult> {
     if (profile.readingRoutes !== undefined) this.#requireRoutedQueue();
+    const publishOptions = { ...options, eligibleLFDIs: options.eligibleLFDIs ?? new Set([profile.lFDI]) };
+    const active = activeReadingRoutes([profile]);
+    this.#prunePending(publishOptions, active);
     const readings = new Set((profile.readingRoutes ?? []).map(({ field }) => field));
     const queued = await this.#queue(profile, { standard: true, extensions: true, readings });
-    const flushed = await this.#retryPending(new Set<string>(), {
-      ...options,
-      eligibleLFDIs: options.eligibleLFDIs ?? new Set([profile.lFDI]),
-    }, activeReadingRoutes([profile]));
+    const flushed = await this.#retryPending(new Set<string>(), publishOptions, active);
     addResult(queued, flushed);
     return queued;
   }
@@ -550,6 +550,16 @@ export class TelemetryPublisher {
     return (await locked).result;
   }
 
+  #prunePending(options: TelemetryPublishOptions, active?: ActiveReadingRoutes): void {
+    throwIfAborted(options.signal);
+    for (const [id, job] of this.#pending) {
+      const ineligible = options.eligibleLFDIs && !options.eligibleLFDIs.has(job.lFDI);
+      const obsolete = active && job.kind === 'reading' && (active.lFDIs.has(job.lFDI) || active.hrefs.has(job.href))
+        && !active.routes.has(readingRouteKey(job.lFDI, job.href, job.payload.mRID));
+      if (ineligible || obsolete) this.#pending.delete(id);
+    }
+  }
+
   async #performDrain(
     attempted: Set<string>,
     options: TelemetryPublishOptions,
@@ -557,22 +567,7 @@ export class TelemetryPublisher {
   ): Promise<TelemetryDrainOutcome> {
     const result = emptyResult();
     while (true) {
-      throwIfAborted(options.signal);
-      if (options.eligibleLFDIs) {
-        for (const [id, job] of this.#pending) {
-          if (!options.eligibleLFDIs.has(job.lFDI)) this.#pending.delete(id);
-        }
-      }
-      if (active) {
-        // A reading queued for a route the current profiles no longer hold (reassignment or
-        // re-registration) would land on an obsolete resource; it is dropped before any send.
-        for (const [id, job] of this.#pending) {
-          if (job.kind === 'reading' && (active.lFDIs.has(job.lFDI) || active.hrefs.has(job.href))
-            && !active.routes.has(readingRouteKey(job.lFDI, job.href, job.payload.mRID))) {
-            this.#pending.delete(id);
-          }
-        }
-      }
+      this.#prunePending(options, active);
       const jobs = [...this.#pending.values()].filter((job) => !attempted.has(job.id));
       if (jobs.length === 0) return { result, attempted };
       for (const job of jobs) attempted.add(job.id);
@@ -709,7 +704,7 @@ function buildJobs(profile: TelemetryProfile, sample: TelemetrySample, lanes: Te
     const { readingType } = READING_DEFINITIONS[route.field];
     const time = partTime(sample, route.field);
     jobs.push({
-      id: `${profile.lFDI}:${time}:reading:${route.readingMrid}`,
+      id: `${profile.lFDI}:${time}:reading:${route.readingMrid}:${route.href}`,
       lFDI: profile.lFDI,
       timestamp: time,
       kind: 'reading',
