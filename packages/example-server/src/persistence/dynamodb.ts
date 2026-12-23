@@ -75,15 +75,20 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
         } : {}),
       };
       if (options.ifProgram) {
+        const condition = {
+          TableName: this.#tableName,
+          Key: { PK: partitionKey(record.connectionId), SK: sortKey('program', options.ifProgram.id) },
+          ConditionExpression: '#record.#token = :token',
+          ExpressionAttributeNames: { '#record': 'record', '#token': 'token' },
+          ExpressionAttributeValues: { ':token': options.ifProgram.token },
+        };
         await this.#client.send(new TransactWriteCommand({
           TransactItems: [
-            { ConditionCheck: {
-              TableName: this.#tableName,
-              Key: { PK: partitionKey(record.connectionId), SK: sortKey('program', options.ifProgram.id) },
-              ConditionExpression: '#record.#token = :token',
-              ExpressionAttributeNames: { '#record': 'record', '#token': 'token' },
-              ExpressionAttributeValues: { ':token': options.ifProgram.token },
-            } },
+            record.recordType === 'control' ? { Update: {
+              ...condition,
+              UpdateExpression: 'SET #record.controlRevision = if_not_exists(#record.controlRevision, :zero) + :one',
+              ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ':zero': 0, ':one': 1 },
+            } } : { ConditionCheck: condition },
             { Put: put },
           ],
         }));

@@ -44,12 +44,13 @@ export class MemoryPartnerPersistence implements PartnerPersistence {
   async put(record: PartnerRecord, options: PutOptions = {}): Promise<boolean> {
     const recordKey = key(record.connectionId, record.recordType, record.id);
     const existing = this.#state.records.get(recordKey);
+    if (options.ifAbsent && existing && !this.#expired(existing)) return false;
+    if (options.ifMatches && !isDeepStrictEqual(existing, options.ifMatches)) return false;
     if (options.ifProgram) {
       const program = this.#state.records.get(key(record.connectionId, 'program', options.ifProgram.id));
       if (program?.recordType !== 'program' || program.token !== options.ifProgram.token) return false;
+      if (record.recordType === 'control') program.controlRevision = (program.controlRevision ?? 0) + 1;
     }
-    if (options.ifAbsent && existing && !this.#expired(existing)) return false;
-    if (options.ifMatches && !isDeepStrictEqual(existing, options.ifMatches)) return false;
     this.#state.records.set(recordKey, structuredClone(record));
     return true;
   }

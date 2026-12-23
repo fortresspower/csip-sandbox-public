@@ -51,7 +51,14 @@ export interface StoredSetting {
   curve?: DERCurve & { token: string };
 }
 
+export interface ResponseTargetRecord extends PersistedRecord {
+  recordType: 'response-target';
+  expiresAt: number;
+  legacy?: boolean;
+}
+
 export interface ProgramRecord extends PersistedRecord {
+  controlRevision?: number;
   defaultControl?: StoredSetting & { mRID: string };
   recordType: 'program';
   mRID: string;
@@ -112,7 +119,7 @@ export type PartnerRecord =
   | AssignmentRecord
   | ProgramRecord
   | ControlRecord
-  | (PersistedRecord & { recordType: 'response-target'; expiresAt: number })
+  | ResponseTargetRecord
   | ExchangeRecord;
 
 export interface PutOptions {

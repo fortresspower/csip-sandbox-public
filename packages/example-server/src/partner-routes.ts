@@ -14,7 +14,7 @@ import {
   type DERControlBase,
   type ReadingType,
 } from '@fortress-csip/protocol';
-import { PartnerDomain, belongsToProgram, opaqueToken } from './partner-domain.js';
+import { PartnerDomain, belongsToProgram, isLegacyProgram, opaqueToken } from './partner-domain.js';
 import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord, StoredSetting } from './persistence/port.js';
 
 /** postRate advertised on client-registered MirrorUsagePoints. */
@@ -153,21 +153,25 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
       domain.persistence().get<ControlRecord>(connectionId, 'control', parsed.subject),
     ]);
     const liveControl = program && control && belongsToProgram(control, program) ? control : undefined;
-    const destination = liveControl || await domain.hasRetainedResponseTarget(connectionId, token, parsed.subject);
-    if (!destination && !program) throw httpError(404, 'DERProgram not found');
-    if (!device || !destination) {
+    const retained = liveControl ? undefined : await domain.retainedResponseTarget(connectionId, token, parsed.subject);
+    if (!retained && !program) throw httpError(404, 'DERProgram not found');
+    if (!device || (!liveControl && !retained)) {
       throw httpError(422, 'response does not match this connection, device, and program');
     }
+    const legacy = program ? isLegacyProgram(program) : retained?.legacy;
+    const key = `${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`;
     const stored = await domain.recordExchange({
       connectionId,
       recordType: 'response',
-      id: opaqueToken('response', connectionId, `${token}\0${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`),
+      id: opaqueToken('response', connectionId, legacy ? key : `${token}\0${key}`),
       category: `status-${parsed.status}`,
       deviceLfdi: parsed.endDeviceLFDI,
       subject: parsed.subject,
       xml: body,
     });
-    if (liveControl && parsed.status >= 3 && parsed.status !== 11) await domain.completeControl(connectionId, liveControl);
+    if (liveControl?.opModFixedW !== undefined && parsed.status >= 3 && parsed.status !== 11) {
+      await domain.completeControl(connectionId, liveControl);
+    }
     response.setHeader('Location', `/sep2/r/${token}/responses/${stored.id}`);
     response.status(201).end();
   }));

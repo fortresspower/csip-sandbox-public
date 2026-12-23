@@ -228,6 +228,41 @@ describe('production-shaped partner loop', () => {
     expect(await domain.telemetry('partner-b')).toHaveLength(0);
   });
 
+  it('returns the pre-upgrade response Location on retries before and after program removal', async () => {
+    const now = () => 100;
+    const persistence = new MemoryPartnerPersistence({ now });
+    const { app, domain } = makePartnerApp({ persistence, now, resolveConnection: () => 'test' });
+    await domain.createConnection('test', AGGREGATOR);
+    await domain.registerDevice('test', DEVICE_ALPHA);
+    const token = 'p-df9f335b5e4a9f159742';
+    const id = 'r-b2f1a39c4964983193f7';
+    const common = { connectionId: 'test', createdAt: 100, updatedAt: 100 };
+    await persistence.put({ ...common, recordType: 'program', id: 'grid', token, mRID: 'AA00', primacy: 0 });
+    await persistence.put({
+      ...common, recordType: 'control', id: 'legacy', mRID: 'legacy', programId: 'grid', opModFixedW: 0,
+      creationTime: 100, start: 100, duration: 60, responseRequired: '03', currentStatus: 1,
+    });
+    const original = await domain.recordExchange({
+      connectionId: 'test', recordType: 'response', id, deviceLfdi: DEVICE_ALPHA, subject: 'legacy', category: 'status-1',
+    });
+    const send = (destination: string) => request(app).post(`/sep2/r/${destination}/responses`)
+      .set('Content-Type', 'application/sep+xml')
+      .send(`<DERControlResponse xmlns="urn:ieee:std:2030.5:ns">
+        <createdDateTime>100</createdDateTime><endDeviceLFDI>${DEVICE_ALPHA}</endDeviceLFDI>
+        <status>1</status><subject>legacy</subject></DERControlResponse>`);
+    const location = `/sep2/r/${token}/responses/${id}`;
+    await send(token).expect(201).expect('Location', location);
+    await domain.removeProgram('test', 'grid');
+    await send(token).expect(201).expect('Location', location);
+    expect(await domain.responses('test')).toEqual([original]);
+    const replacement = await domain.createProgram('test', 'grid', 'AA00');
+    await domain.publishControl({
+      connectionId: 'test', programId: 'grid', mRID: 'legacy', opModFixedW: 0, start: 100, duration: 60,
+    });
+    await send(replacement.token).expect(201);
+    expect(await domain.responses('test')).toHaveLength(2);
+  });
+
   it('expires a control after a terminal declined response', async () => {
     let clock = 100;
     const persistence = new MemoryPartnerPersistence({ now: () => clock });
@@ -661,6 +696,28 @@ describe('assigned grid settings', () => {
       await expect(resources.postControlResponse(replyTo, { ...response, endDeviceLFDI: '3'.repeat(40) })).rejects.toMatchObject({ status: 422 });
       advance(30 * 24 * 60 * 60);
       await expect(resources.postControlResponse(replyTo, response)).rejects.toMatchObject({ status: 404 });
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('allows cancellation after the previous device reports stand-down on an assignment move', async () => {
+    const { admin, domain, session, discover, resources, transport } = await setup();
+    try {
+      await admin('control', 'publish', '--mrid', 'AA02', '--start', '1000', '--volt-var', curve('BB02', -30));
+      const { delivered } = await session.runOnce(await discover());
+      expect(delivered).toMatchObject([{ wireMrid: 'AA02', assignedLFDIs: [DEVICE_ALPHA] }]);
+      await domain.moveAssignment('test', 'grid', DEVICE_BETA);
+      const moved = await discover();
+      const result = await session.runOnce(moved);
+      expect(result.responses).toEqual({ sent: 1, failed: 0 });
+      expect(await domain.responses('test')).toContainEqual(expect.objectContaining({
+        category: 'status-6', deviceLfdi: DEVICE_ALPHA, subject: 'AA02',
+      }));
+      const { controlListHref } = moved.devices.find(device => device.lFDI === DEVICE_BETA)!.programs[0];
+      expect((await resources.derControls(controlListHref)).items).toMatchObject([{ EventStatus: { currentStatus: 1 } }]);
+      await admin('control', 'cancel', '--mrid', 'AA02');
+      expect((await resources.derControls(controlListHref)).items).toMatchObject([{ EventStatus: { currentStatus: 2 } }]);
     } finally {
       transport.close();
     }

@@ -12,6 +12,7 @@ import type {
   MirrorRecord,
   PartnerPersistence,
   ProgramRecord,
+  ResponseTargetRecord,
   RetentionPolicy,
 } from './persistence/port.js';
 import { DEFAULT_RETENTION as DEFAULT_RETENTION_VALUE } from './persistence/port.js';
@@ -211,27 +212,31 @@ export class PartnerDomain {
 
   async removeProgram(connectionId: string, programId: string): Promise<void> {
     const program = await this.#requireProgram(connectionId, programId);
+    if (await this.#persistence.get(connectionId, 'assignment', programId)) {
+      throw new Error('remove the assignment before removing the program');
+    }
+    const controls = await this.controls(connectionId, program);
+    const now = this.#now();
+    for (const control of controls) {
+      if (control.responseRequired === '00') continue;
+      if (!await this.#persistence.put({
+        connectionId,
+        recordType: 'response-target',
+        id: responseTargetId(program.token, control.mRID),
+        ...(isLegacyProgram(program) ? { legacy: true } : {}),
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: now + this.#retention.historySeconds,
+      })) throw new Error('could not retain response destination');
+    }
     if (!await this.#persistence.deleteUnassignedProgram(program)) {
       throw new Error('program changed or has an assignment to remove first');
     }
-    const now = this.#now();
-    for (const control of await this.controls(connectionId, program)) {
-      if (control.responseRequired !== '00') {
-        await this.#persistence.put({
-          connectionId,
-          recordType: 'response-target',
-          id: responseTargetId(program.token, control.mRID),
-          createdAt: now,
-          updatedAt: now,
-          expiresAt: now + this.#retention.historySeconds,
-        });
-      }
-      await this.#persistence.deleteProgramControl(control);
-    }
+    for (const control of controls) await this.#persistence.deleteProgramControl(control);
   }
 
-  async hasRetainedResponseTarget(connectionId: string, token: string, subject: string): Promise<boolean> {
-    return !!await this.#persistence.get(connectionId, 'response-target', responseTargetId(token, subject));
+  retainedResponseTarget(connectionId: string, token: string, subject: string): Promise<ResponseTargetRecord | undefined> {
+    return this.#persistence.get<ResponseTargetRecord>(connectionId, 'response-target', responseTargetId(token, subject));
   }
 
   async publishDefault(input: PublishDefaultInput): Promise<void> {
@@ -497,9 +502,13 @@ function responseTargetId(token: string, subject: string): string {
   return createHash('sha256').update(JSON.stringify([token, subject])).digest('hex');
 }
 
+export function isLegacyProgram(program: ProgramRecord): boolean {
+  return program.token === opaqueToken('program', program.connectionId, program.id);
+}
+
 export function belongsToProgram(control: ControlRecord, program: ProgramRecord): boolean {
-  return control.programId === program.id
-    && (control.programToken ?? opaqueToken('program', control.connectionId, control.programId)) === program.token;
+  return control.connectionId === program.connectionId && control.programId === program.id
+    && (control.programToken === undefined ? isLegacyProgram(program) : control.programToken === program.token);
 }
 
 export function opaqueToken(kind: string, connectionId: string, id: string): string {

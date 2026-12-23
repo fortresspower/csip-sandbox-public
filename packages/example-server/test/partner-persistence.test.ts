@@ -98,7 +98,7 @@ for (const [name, factory] of [
         return remove(expected);
       });
       await expect(domain.removeProgram('test', 'grid')).rejects.toThrow(/assignment/);
-      expect(await domain.programs('test')).toEqual([program]);
+      expect(await domain.programs('test')).toMatchObject([program]);
       expect(await domain.controls('test')).toEqual([event]);
       expect(await domain.device('test', DEVICE_ALPHA)).toMatchObject({ assignedProgramIds: ['grid'] });
     });
@@ -133,6 +133,46 @@ for (const [name, factory] of [
       expect(await domain.controls('test')).toEqual([]);
       expect(await domain.device('test', DEVICE_ALPHA)).toMatchObject({ assignedProgramIds: [] });
       expect((await domain.programs('test'))[0].defaultControl?.mRID).toBe(action === 'withdraw' ? 'AA01' : undefined);
+    });
+
+    it('keeps removal retryable when saving a response destination fails', async () => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      await domain.createConnection('test', AGGREGATOR);
+      const program = await domain.createProgram('test', 'grid', 'AA00');
+      const event = await domain.publishControl({
+        connectionId: 'test', programId: 'grid', mRID: 'active', start: 100, duration: 60, opModFixedW: 0,
+      });
+      vi.spyOn(pair.first, 'put').mockRejectedValueOnce(new Error('write unavailable'));
+      await expect(domain.removeProgram('test', 'grid')).rejects.toThrow(/write unavailable/);
+      const restarted = new PartnerDomain({ persistence: pair.restart(), now });
+      expect(await restarted.publishedControls('test', 'grid')).toEqual([event]);
+      await restarted.removeProgram('test', 'grid');
+      expect(await restarted.retainedResponseTarget('test', program.token, 'active')).toBeDefined();
+      expect(await restarted.controls('test')).toEqual([]);
+    });
+
+    it('requires a fresh cleanup snapshot if a control is published during removal', async () => {
+      const now = () => 100;
+      const pair = factory(now);
+      const domain = new PartnerDomain({ persistence: pair.first, now });
+      const other = new PartnerDomain({ persistence: pair.restart(), now });
+      await domain.createConnection('test', AGGREGATOR);
+      const program = await domain.createProgram('test', 'grid', 'AA00');
+      const remove = pair.first.deleteUnassignedProgram.bind(pair.first);
+      vi.spyOn(pair.first, 'deleteUnassignedProgram').mockImplementationOnce(async expected => {
+        await other.publishControl({
+          connectionId: 'test', programId: 'grid', mRID: 'AA02', start: 100, duration: 60,
+          opModFixedPFInjectW: { displacement: 950, multiplier: -3, excitation: false },
+        });
+        return remove(expected);
+      });
+      await expect(domain.removeProgram('test', 'grid')).rejects.toThrow(/program changed/);
+      expect(await other.publishedControls('test', 'grid')).toMatchObject([{ mRID: 'AA02' }]);
+      await domain.removeProgram('test', 'grid');
+      expect(await other.retainedResponseTarget('test', program.token, 'AA02')).toBeDefined();
+      expect(await other.controls('test')).toEqual([]);
     });
 
     it('cleans up only controls of the removed program instance', async () => {
@@ -284,12 +324,12 @@ for (const [name, factory] of [['memory', memoryPair], ['dynamodb', dynamoPair]]
       await domain.removeProgram('test', 'grid');
       const restarted = new PartnerDomain({ persistence: pair.restart(), now });
       clock = 129;
-      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'active')).toBe(true);
-      expect(await restarted.hasRetainedResponseTarget('other', program.token, 'active')).toBe(false);
-      expect(await restarted.hasRetainedResponseTarget('test', 'unknown', 'active')).toBe(false);
-      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'silent')).toBe(false);
+      expect(await restarted.retainedResponseTarget('test', program.token, 'active')).toBeDefined();
+      expect(await restarted.retainedResponseTarget('other', program.token, 'active')).toBeUndefined();
+      expect(await restarted.retainedResponseTarget('test', 'unknown', 'active')).toBeUndefined();
+      expect(await restarted.retainedResponseTarget('test', program.token, 'silent')).toBeUndefined();
       clock = 130;
-      expect(await restarted.hasRetainedResponseTarget('test', program.token, 'active')).toBe(false);
+      expect(await restarted.retainedResponseTarget('test', program.token, 'active')).toBeUndefined();
     });
 
     it('retains grid history for 30 seconds beyond the interval with or without a response', async () => {
@@ -432,7 +472,7 @@ class FakeDocumentClient {
       }
       const operations = input.TransactItems as Array<Record<string, any>>;
       for (const operation of operations) {
-        const write = operation.Put ?? operation.Delete ?? operation.ConditionCheck;
+        const write = operation.Put ?? operation.Delete ?? operation.Update ?? operation.ConditionCheck;
         const existing = this.#items.get(`${(write.Item ?? write.Key).PK}|${(write.Item ?? write.Key).SK}`);
         if (write.ConditionExpression === 'attribute_not_exists(PK)' && existing) {
           throw transactionConditionalFailure();
@@ -455,6 +495,10 @@ class FakeDocumentClient {
         if (operation.Put) {
           const item = structuredClone(operation.Put.Item);
           this.#items.set(`${item.PK}|${item.SK}`, item);
+        } else if (operation.Update) {
+          const { Key, ExpressionAttributeValues } = operation.Update;
+          const program = this.#items.get(`${Key.PK}|${Key.SK}`)!.record as { controlRevision?: number };
+          program.controlRevision = (program.controlRevision ?? ExpressionAttributeValues[':zero']) + ExpressionAttributeValues[':one'];
         } else if (operation.Delete) {
           this.#items.delete(`${operation.Delete.Key.PK}|${operation.Delete.Key.SK}`);
         }
