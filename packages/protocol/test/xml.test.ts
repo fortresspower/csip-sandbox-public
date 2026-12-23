@@ -16,6 +16,7 @@ import {
   serializeDERCapability,
   serializeDERControlResponse,
   serializeDERStatus,
+  serializeEndDevice,
   serializeMirrorMeterReading,
   serializeMirrorUsagePoint,
 } from '../src/xml.js';
@@ -25,6 +26,15 @@ const fixture = (name: string): string =>
   readFileSync(fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url)), 'utf8');
 
 describe('xml', () => {
+  it('appends a zero check digit when the first 36 bits give decimal 19', () => {
+    const xml = serializeEndDevice({ lFDI: '000000013'.padEnd(40, 'f') });
+    expect(xml).toContain('<sFDI>190</sFDI>');
+  });
+
+  it('uses all 36 bits even when the prefix exceeds 32 bits', () => {
+    expect(serializeEndDevice({ lFDI: 'f'.repeat(40) })).toContain('<sFDI>687194767357</sFDI>');
+  });
+
   it('serializes a MirrorMeterReading with the 2030.5 namespace and ReadingType', () => {
     const xml = serializeMirrorMeterReading({
       mRID: 'AABB', description: 'Real Power(W)',

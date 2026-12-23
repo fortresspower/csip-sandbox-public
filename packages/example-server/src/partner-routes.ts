@@ -3,9 +3,10 @@ import {
   parseDERCapability,
   parseDERControlResponse,
   parseDERStatus,
-  parseEndDevice,
+  parseEndDeviceRegistration,
   parseMirrorMeterReading,
   parseMirrorUsagePoint,
+  sfdiFromLfdi,
   type DERControl,
   type ReadingType,
 } from '@fortress-csip/protocol';
@@ -48,10 +49,19 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 
   router.post('/r/:connectionToken/devices', route(async (request, response) => {
     const connectionId = await requireConnectionToken(domain, resolveConnection, request);
-    const parsed = parseXml('EndDevice', () => parseEndDevice(bodyText(request)));
+    const parsed = parseXml('EndDevice', () => parseEndDeviceRegistration(bodyText(request)));
     if (!/^[0-9a-f]{40}$/.test(parsed.lFDI)) {
       throw httpError(422, 'EndDevice LFDI must be 40 lowercase hexadecimal characters');
     }
+    const refuse = (reason: string) => {
+      response.status(400).type('text/plain').send(reason);
+    };
+    if (!parsed.sFDI) return refuse('sFDI is required.');
+    if (!parsed.changedTime) return refuse('changedTime is required.');
+    if (!/^\+?\d+$/.test(parsed.sFDI) || Number(parsed.sFDI) !== sfdiFromLfdi(parsed.lFDI)) {
+      return refuse('sFDI does not match lFDI.');
+    }
+    if (!/^[+-]?\d+$/.test(parsed.changedTime)) return refuse('changedTime must be an integer.');
     const { device, created } = await domain.registerDevice(connectionId, parsed.lFDI);
     response.setHeader('Location', deviceHref(device));
     response.status(created ? 201 : 200).end();

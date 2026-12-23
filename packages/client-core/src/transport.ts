@@ -331,21 +331,23 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
           const body = Buffer.concat(chunks).toString('utf8');
           const status = response.statusCode ?? 0;
           const headersOut = responseHeaders(response.headers);
+          const contentType = headersOut['content-type'];
           finish(() => {
             if (status >= 300 && status < 400 && status !== 304) {
               reject(new CsipProtocolError(
                 `redirects are not allowed for CSIP requests${headersOut.location ? `: ${headersOut.location}` : ''}`,
                 status,
                 body,
+                contentType,
               ));
             } else if (status === 401 || status === 403) {
-              reject(new CsipAuthorizationError(method, target.href, status, body));
+              reject(new CsipAuthorizationError(method, target.href, status, body, contentType));
             } else if (status === 408) {
-              reject(new CsipTimeoutError(method, target.href, timeoutMs));
+              reject(new CsipTimeoutError(method, target.href, timeoutMs, status, body, contentType));
             } else if (status === 429 || status >= 500) {
-              reject(new CsipRetryableServerError(method, target.href, status, body));
+              reject(new CsipRetryableServerError(method, target.href, status, body, undefined, contentType));
             } else if (status >= 400) {
-              reject(new CsipProtocolError(`${method} ${target.href} failed with status ${status}`, status, body));
+              reject(new CsipProtocolError(`${method} ${target.href} failed with status ${status}`, status, body, contentType));
             } else {
               resolve({ status, headers: headersOut, body });
             }

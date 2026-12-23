@@ -7,8 +7,8 @@
     "./state-machine": "./src/state-machine.ts"
   },
   "dependencies": {
-    "@fortress-csip/client-core": "0.7.0",
-    "@fortress-csip/protocol": "0.2.0",
+    "@fortress-csip/client-core": "0.7.1",
+    "@fortress-csip/protocol": "0.2.1",
     "express": "^4.22.3"
   },
   "devDependencies": { "@types/express": "^4.17.21" }

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CsipDiscoveryError,
   deviceLfdi,
@@ -31,6 +31,38 @@ class CountingStore extends MemorySessionStore {
 describe('in-band EndDevice enrollment', () => {
   const fixtures: RunningFixture[] = [];
   afterEach(async () => Promise.all(fixtures.splice(0).map((fixture) => fixture.close())));
+
+  it('posts the IEEE 2030.5-2018 §§6.3.2–6.3.4 example in schema order with the creation time', async () => {
+    const lFDI = '3e4f45ab31edfe5b67e343e5e4562e31984e23e5';
+    let body = '';
+    const fixture = await startFixture(async (request, response) => {
+      body = await readBody(request);
+      response.writeHead(201, { location: '/sep2/edev/1' }).end();
+    });
+    fixtures.push(fixture);
+    const resources = new ResourceClient({ transport: fixture.transport, store: new MemorySessionStore() });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_725_000_000_999);
+    try {
+      await resources.createEndDevice('/sep2/edev', lFDI);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(body.replace(/>\s+</g, '><').trim()).toBe(xml('EndDevice',
+      `<lFDI>${lFDI}</lFDI><sFDI>167261211391</sFDI><changedTime>1725000000</changedTime>`));
+  });
+
+  it.each([400, 403, 408, 503])('keeps the registration refusal details for HTTP %i', async (status) => {
+    const contentType = 'application/sep+xml; charset=utf-8';
+    const body = xml('Error', '<reasonCode>1</reasonCode>');
+    const fixture = await startFixture((_request, response) => {
+      response.writeHead(status, { 'Content-Type': contentType }).end(body);
+    });
+    fixtures.push(fixture);
+    const resources = new ResourceClient({ transport: fixture.transport, store: new MemorySessionStore() });
+    await expect(resources.createEndDevice('/sep2/edev', LFDI)).rejects.toMatchObject({
+      status, responseContentType: contentType, responseBody: body,
+    });
+  });
 
   it('coalesces concurrent reconciliation, persists Location, and later matches the list', async () => {
     let fixture!: RunningFixture;

@@ -43,6 +43,26 @@ describe('production-shaped partner loop', () => {
     expect(capability.text).not.toContain('<pollRate>');
   });
 
+  it.each([
+    ['<changedTime>1</changedTime>', 'sFDI is required.'],
+    ['<sFDI>45812984496</sFDI>', 'changedTime is required.'],
+    ['<sFDI>45812984497</sFDI><changedTime>1</changedTime>', 'sFDI does not match lFDI.'],
+    ['<sFDI>190</sFDI><changedTime>1</changedTime>', 'sFDI does not match lFDI.'],
+    ['<sFDI>45812984496</sFDI><changedTime>1.5</changedTime>', 'changedTime must be an integer.'],
+  ])('rejects invalid registration fields before storage (%s)', async (fields, reason) => {
+    const persistence = new MemoryPartnerPersistence();
+    const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'partner-a' });
+    await domain.createConnection('partner-a', AGGREGATOR);
+    const capability = await request(app).get('/sep2/capability');
+    const listHref = /EndDeviceListLink href="([^"]+)"/.exec(capability.text)![1];
+    const response = await request(app).post(listHref).type('application/sep+xml')
+      .send(`<EndDevice xmlns="urn:ieee:std:2030.5:ns"><lFDI>${DEVICE_ALPHA}</lFDI>${fields}</EndDevice>`);
+    expect(response.status).toBe(400);
+    expect(response.type).toBe('text/plain');
+    expect(response.text).toBe(reason);
+    expect(await domain.devices('partner-a')).toHaveLength(0);
+  });
+
   it('discovers variable paths, enrolls devices, follows assignment moves, and records responses and telemetry', async () => {
     let clock = 1_725_000_000;
     const state = createMemoryPersistenceState();
@@ -61,7 +81,16 @@ describe('production-shaped partner loop', () => {
     const resources = new ResourceClient({ transport, store: sessionStore });
     const enrollment = new EndDeviceEnrollment({ resources, store: sessionStore });
 
+    const { EndDeviceListLink } = await resources.deviceCapability('/sep2/capability');
+    const thin = `<EndDevice xmlns="urn:ieee:std:2030.5:ns"><lFDI>${DEVICE_ALPHA}</lFDI></EndDevice>`;
+    await expect(transport.post(EndDeviceListLink!, thin)).rejects.toMatchObject({
+      status: 400, responseContentType: 'text/plain; charset=utf-8', responseBody: 'sFDI is required.',
+    });
     const deviceAlpha = await enrollment.reconcile('/sep2/capability', DEVICE_ALPHA);
+    const repeated = await resources.createEndDevice(EndDeviceListLink!, DEVICE_ALPHA);
+    expect(repeated.status).toBe(200);
+    expect(repeated.headers.location).toBe(deviceAlpha.href);
+    expect(await domain.devices('partner-a')).toHaveLength(1);
     const deviceBeta = await enrollment.reconcile('/sep2/capability', DEVICE_BETA);
     expect(deviceAlpha.href).not.toMatch(/\/\d+(?:\/|$)/);
     expect(deviceBeta.href).not.toBe(deviceAlpha.href);

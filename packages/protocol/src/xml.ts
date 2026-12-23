@@ -358,8 +358,32 @@ export function parseEndDevice(xml: string, options: XmlParseOptions = {}): EndD
   return parseEndDeviceRecord(parseRoot(xml, 'EndDevice', options));
 }
 
+/** Read the POST fields separately so discovery still accepts older EndDevice records. */
+export function parseEndDeviceRegistration(xml: string, options: XmlParseOptions = {}) {
+  const root = parseRoot(xml, 'EndDevice', options);
+  return {
+    ...parseEndDeviceRecord(root),
+    sFDI: optionalString(root, 'sFDI'),
+    changedTime: optionalString(root, 'changedTime'),
+  };
+}
+
+/** IEEE 2030.5-2018 §6.3.3. Nine hex digits and the checked result both fit exactly in a Number. */
+export function sfdiFromLfdi(lFDI: string): number {
+  if (!/^[0-9a-f]{40}$/i.test(lFDI)) throw new Error('lFDI must be 40 hexadecimal characters');
+  const prefix = Number.parseInt(lFDI.slice(0, 9), 16);
+  let sum = 0;
+  for (const digit of String(prefix)) sum += Number(digit);
+  return prefix * 10 + (10 - sum % 10) % 10;
+}
+
 export function serializeEndDevice(device: Pick<EndDevice, 'lFDI'>): string {
-  return xmlDocument('EndDevice', { lFDI: device.lFDI });
+  // AbstractDevice fields precede EndDevice fields. The server manages optional enabled.
+  return xmlDocument('EndDevice', {
+    lFDI: device.lFDI,
+    sFDI: sfdiFromLfdi(device.lFDI),
+    changedTime: Math.floor(Date.now() / 1_000),
+  });
 }
 
 export function parseFunctionSetAssignmentsList(
