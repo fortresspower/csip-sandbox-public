@@ -32,8 +32,12 @@ the server supports:
 - standard MirrorUsagePoint publication; and
 - DER status and capability destinations when advertised.
 
-`pollRate` and `postRate` are positive seconds. Fortress honors slower telemetry rates and clamps
-faster telemetry requests to a five-minute minimum. Lists support `s` and `l` pagination. Fortress
+`pollRate` and `postRate` are positive seconds. For pre-provisioned MirrorUsagePoints, Fortress
+honors slower rates and clamps faster requests to a five-minute minimum.
+For optional per-reading registration, see the
+[client-core usage guide](../../README.md#production-shaped-client-core).
+
+Lists support `s` and `l` pagination. Fortress
 requests `l=500` when an advertised initial list link omits `l`; the partner must accept and return
 up to 500 items per page, and every `next` link must preserve the server-selected page size. A
 smaller page remains protocol-correct, but it does not meet the six-figure production cadence gate.
@@ -97,10 +101,10 @@ owed across a partner outage and are retried after recovery.
 
 ## Telemetry
 
-The standard MirrorUsagePoint lane contains available readings for active power and may include
-reactive power, frequency, voltage, state of charge, connection state, and operating state. DERStatus
-and DERCapability are published at their discovered destinations. A missing measurement is omitted;
-it is never fabricated as zero.
+The standard MirrorUsagePoint lane carries available active power, reactive power, frequency and
+voltage readings. State of charge, connection state and operating state belong to DERStatus.
+DERStatus and DERCapability are published at their discovered destinations. A missing measurement
+is omitted and never fabricated as zero.
 
 Fortress-only measurements use a separate MirrorUsagePoint and `fortress:*` mRIDs. A generic partner
 can ignore that extension lane without affecting standard telemetry. Stale samples are rejected and

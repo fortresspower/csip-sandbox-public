@@ -4,11 +4,13 @@ import request from 'supertest';
 import {
   AssignmentDiscovery,
   createCsipTransport,
+  CsipDiscoveryError,
   CsipSession,
   EndDeviceEnrollment,
   MemorySessionStore,
   ResourceClient,
   TelemetryPublisher,
+  telemetryReadingIdentity,
   type ControlIntent,
 } from '@fortress-csip/client-core';
 import { makePartnerApp } from '../src/partner-app.js';
@@ -230,6 +232,133 @@ describe('production-shaped partner loop', () => {
     expect(response.text).not.toContain('secret-name');
     expect(logged).toHaveBeenCalledWith(expect.stringContaining('"category":"persistence_throttled"'));
     logged.mockRestore();
+  });
+
+  it.each(['publish', 'runDue'] as const)('%s rejects another device’s reading routes before posting', async (method) => {
+    const clock = 1_725_000_000;
+    const persistence = new MemoryPartnerPersistence({ now: () => clock });
+    const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'partner-a', now: () => clock });
+    await domain.createConnection('partner-a', AGGREGATOR);
+    await domain.registerDevice('partner-a', DEVICE_ALPHA);
+    await domain.registerDevice('partner-a', DEVICE_BETA);
+    const server = await listen(app);
+    const transport = createCsipTransport({
+      baseUrl: `http://localhost:${(server.address() as { port: number }).port}`,
+      environment: 'local-test',
+      resolveDns: async () => ['127.0.0.1'],
+    });
+    const resources = new ResourceClient({ transport, store: new MemorySessionStore() });
+    try {
+      const telemetry = new TelemetryPublisher({
+        resources,
+        source: { async read(lFDI) { return { timestamp: clock, activePowerW: lFDI === DEVICE_BETA ? 42 : 9876 }; } },
+        now: () => clock,
+        staggerInitialRun: false,
+      });
+      const [alpha] = await telemetry.discover('/sep2/capability', new Set([DEVICE_ALPHA]), { registerReadingTypes: true });
+      const [beta] = await telemetry.discover('/sep2/capability', new Set([DEVICE_BETA]), { registerReadingTypes: true });
+      expect(await telemetry.publish(beta)).toMatchObject({ sent: 1 });
+      const mixed = { ...alpha, readingRoutes: beta.readingRoutes };
+      const post = vi.spyOn(transport, 'post');
+      const result = method === 'publish' ? telemetry.publish(mixed) : telemetry.runDue([mixed]);
+      await expect.soft(result).rejects.toThrow(CsipDiscoveryError);
+      const power = beta.readingRoutes!.find(({ field }) => field === 'activePowerW')!;
+      const point = await resources.mirrorUsagePoint(power.href);
+      expect(point.MirrorMeterReadings[0].Reading.value).toBe(42);
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      transport.close();
+    }
+  });
+
+  it('registers each reading type on its own Location and reads back published readings and the full DERStatus', async () => {
+    let clock = 1_725_000_000;
+    const persistence = new MemoryPartnerPersistence({ now: () => clock });
+    const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'partner-a', now: () => clock });
+    await domain.createConnection('partner-a', AGGREGATOR);
+    await domain.registerDevice('partner-a', DEVICE_ALPHA);
+    await domain.registerDevice('partner-a', DEVICE_BETA);
+    const server = await listen(app);
+    const transport = createCsipTransport({
+      baseUrl: `http://localhost:${(server.address() as { port: number }).port}`,
+      environment: 'local-test',
+      resolveDns: async () => ['127.0.0.1'],
+    });
+    const resources = new ResourceClient({ transport, store: new MemorySessionStore() });
+    const sample = {
+      timestamp: clock,
+      activePowerW: -2_850,
+      reactivePowerVar: 120,
+      frequencyHz: 60.01,
+      voltageV: 241.3,
+      status: {
+        operationalMode: 2,
+        connectionStatus: 0b111,
+        stateOfChargePercent: 57.3,
+        storageConnectionStatus: 0b111,
+        localControlModeStatus: 1,
+        manufacturerStatus: 'OK',
+        inverterStatus: 4,
+        storageModeStatus: 1,
+      },
+    };
+    const telemetry = new TelemetryPublisher({ resources, source: { async read() { return sample; } }, now: () => clock });
+
+    const [profile] = await telemetry.discover('/sep2/capability', new Set([DEVICE_ALPHA]), { registerReadingTypes: true });
+    const [again] = await telemetry.discover('/sep2/capability', new Set([DEVICE_ALPHA]), { registerReadingTypes: true });
+    expect(again).toEqual(profile);
+    expect(new Set(profile.readingRoutes!.map(({ href }) => href)).size).toBe(4);
+    expect(profile.readingRoutes!.every(({ intervalSeconds }) => intervalSeconds === 60)).toBe(true);
+    const mirrors = await domain.mirrors('partner-a');
+    expect(mirrors.map(({ deviceLfdi }) => deviceLfdi)).toEqual([DEVICE_ALPHA, DEVICE_ALPHA, DEVICE_ALPHA, DEVICE_ALPHA]);
+
+    const standard = { ...profile, statusEncoding: 'standard' as const };
+    expect(await telemetry.publish(standard)).toMatchObject({ sent: 5, quarantined: 0 });
+    const decoded = { activePowerW: -2_850, reactivePowerVar: 120, frequencyHz: 60.01, voltageV: 241.3 };
+    for (const route of profile.readingRoutes!) {
+      const usagePoint = await resources.mirrorUsagePoint(route.href);
+      expect(usagePoint).toMatchObject({ mRID: telemetryReadingIdentity(DEVICE_ALPHA, route.field).usagePointMrid, deviceLFDI: DEVICE_ALPHA });
+      const [reading] = usagePoint.MirrorMeterReadings;
+      expect(reading.mRID).toBe(route.readingMrid);
+      expect(reading.Reading.timePeriod.start).toBe(clock);
+      expect(reading.Reading.value * 10 ** (reading.ReadingType.powerOfTenMultiplier ?? 0)).toBeCloseTo(decoded[route.field], 6);
+    }
+
+    const status = await resources.derStatus(profile.derStatusHref!, { encoding: 'standard' });
+    expect(status).toEqual({
+      readingTime: clock,
+      operationalModeStatus: { dateTime: clock, value: 2 },
+      genConnectStatus: { dateTime: clock, value: 7 },
+      stateOfChargeStatus: { dateTime: clock, value: 5730 },
+      storConnectStatus: { dateTime: clock, value: 7 },
+      localControlModeStatus: { dateTime: clock, value: 1 },
+      manufacturerStatus: { dateTime: clock, value: 'OK' },
+      inverterStatus: { dateTime: clock, value: 4 },
+      storageModeStatus: { dateTime: clock, value: 1 },
+    });
+    const telemetryRecords = await domain.telemetry('partner-a');
+    expect(telemetryRecords.every(({ deviceLfdi }) => deviceLfdi === DEVICE_ALPHA)).toBe(true);
+    expect(telemetryRecords.filter(({ category }) => category === 'mirror-registration')).toHaveLength(4);
+    expect(telemetryRecords.filter(({ category }) => category === 'mirror-reading')).toHaveLength(4);
+
+    // Re-registering the same definition keeps one resource; another device cannot take its mRID.
+    const conflicting = {
+      mRID: profile.readingRoutes![0].usagePointMrid,
+      deviceLFDI: DEVICE_BETA,
+      MirrorMeterReadings: [],
+      MirrorMeterReadingDefinitions: [{ mRID: 'AA', ReadingType: { uom: 38 as const } }],
+    };
+    const listHref = (await resources.deviceCapability('/sep2/capability')).MirrorUsagePointListLink!;
+    await expect(resources.registerMirrorUsagePoint(listHref, conflicting)).rejects.toMatchObject({ status: 409 });
+    await expect(resources.registerMirrorUsagePoint(listHref, { ...conflicting, deviceLFDI: DEVICE_ALPHA }))
+      .rejects.toThrow(/returned 204, not 201/);
+    expect(await domain.mirrors('partner-a')).toHaveLength(4);
+    await domain.deleteDevice('partner-a', DEVICE_ALPHA);
+    expect(await domain.mirrors('partner-a')).toHaveLength(0);
+    await expect(resources.mirrorUsagePoint(profile.readingRoutes![0].href)).rejects.toMatchObject({ status: 404 });
+    await domain.registerDevice('partner-a', DEVICE_ALPHA);
+    expect(await domain.derStatus('partner-a', DEVICE_ALPHA)).toBeUndefined();
+    transport.close();
   });
 
   it('supports bounded list pagination without numeric resource identities', async () => {

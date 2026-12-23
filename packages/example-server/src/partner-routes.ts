@@ -4,11 +4,16 @@ import {
   parseDERControlResponse,
   parseDERStatus,
   parseEndDevice,
+  parseMirrorMeterReading,
   parseMirrorUsagePoint,
   type DERControl,
+  type ReadingType,
 } from '@fortress-csip/protocol';
 import { PartnerDomain, opaqueToken } from './partner-domain.js';
-import type { ControlRecord, DeviceRecord, ProgramRecord } from './persistence/port.js';
+import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord } from './persistence/port.js';
+
+/** postRate advertised on client-registered MirrorUsagePoints. */
+const REGISTERED_MIRROR_POST_RATE = 60;
 
 const NS = 'urn:ieee:std:2030.5:ns';
 const DEFAULT_PAGE_SIZE = 500;
@@ -116,9 +121,43 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 
   router.get('/r/:connectionToken/usage-points', route(async (request, response) => {
     const connectionId = await requireConnectionToken(domain, resolveConnection, request);
-    const devices = await domain.devices(connectionId);
+    const [devices, mirrors] = await Promise.all([domain.devices(connectionId), domain.mirrors(connectionId)]);
     const points = devices.flatMap((device) => [usagePointXml(device, 'standard'), usagePointXml(device, 'extensions')]);
+    points.push(...mirrors.map((mirror) => mirrorXml(mirror)));
     sendXml(response, listDocument(request, 'MirrorUsagePointList', points, 300));
+  }));
+
+  // IEEE 2030.5 MirrorUsagePoint registration: 201 with the new resource's Location, or 204 with the
+  // existing Location when the same device registers the same mRID again.
+  router.post('/r/:connectionToken/usage-points', route(async (request, response) => {
+    const connectionId = await requireConnectionToken(domain, resolveConnection, request);
+    const body = bodyText(request);
+    const parsed = parseXml('MirrorUsagePoint', () => parseMirrorUsagePoint(body));
+    const devices = await domain.devices(connectionId);
+    if (devices.some((device) => [`mup-${device.token}`, `fortress:mup-${device.token}`].includes(parsed.mRID))) {
+      throw httpError(409, 'MirrorUsagePoint mRID is reserved by a provisioned usage point');
+    }
+    const { mirror, created } = await domain.registerMirror(connectionId, parsed);
+    if (created) {
+      await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'mirror-registration', deviceLfdi: mirror.deviceLfdi, xml: body });
+    }
+    response.setHeader('Location', mirrorHref(mirror));
+    response.status(created ? 201 : 204).end();
+  }));
+
+  router.get('/r/:mirrorToken/mirror', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    sendXml(response, document('MirrorUsagePoint', [mirrorXml(await requireMirrorToken(domain, connectionId, request.params.mirrorToken), false)]));
+  }));
+
+  router.post('/r/:mirrorToken/mirror', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const mirror = await requireMirrorToken(domain, connectionId, request.params.mirrorToken);
+    const body = bodyText(request);
+    const parsed = parseXml('MirrorMeterReading', () => parseMirrorMeterReading(body));
+    await domain.updateMirrorReading(mirror, parsed);
+    await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'mirror-reading', deviceLfdi: mirror.deviceLfdi, xml: body });
+    response.status(204).end();
   }));
 
   router.post('/r/:deviceToken/usage/:lane', route(async (request, response) => {
@@ -157,9 +196,25 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
     const body = bodyText(request);
-    parseXml('DERStatus', () => parseDERStatus(body));
+    // Both the legacy and the IEEE 2030.5 encodings are accepted; the document is kept as sent.
+    parseXml('DERStatus', () => {
+      try {
+        return parseDERStatus(body);
+      } catch {
+        return parseDERStatus(body, { encoding: 'standard' });
+      }
+    });
     await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'der-status', deviceLfdi: device.lFDI, xml: body });
+    await domain.saveDerStatus(connectionId, device.lFDI, body);
     response.status(204).end();
+  }));
+
+  router.get('/r/:deviceToken/status', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
+    const status = await domain.derStatus(connectionId, device.lFDI);
+    if (!status) throw httpError(404, 'DERStatus has not been reported');
+    response.type('application/sep+xml').status(200).send(status);
   }));
 
   router.put('/r/:deviceToken/capability', route(async (request, response) => {
@@ -219,6 +274,34 @@ function usagePointXml(device: DeviceRecord, lane: 'standard' | 'extensions'): s
     + `<postRate>${extension ? 600 : 300}</postRate><deviceLFDI>${device.lFDI}</deviceLFDI></MirrorUsagePoint>`;
 }
 
+function mirrorHref(mirror: MirrorRecord): string {
+  return `/sep2/r/${mirror.token}/mirror`;
+}
+
+function readingTypeXml(type: ReadingType): string {
+  const field = (name: string, value: number | undefined): string => value === undefined ? '' : `<${name}>${value}</${name}>`;
+  return `<ReadingType>${field('dataQualifier', type.dataQualifier)}${field('flowDirection', type.flowDirection)}`
+    + `${field('kind', type.kind)}${field('phase', type.phase)}${field('powerOfTenMultiplier', type.powerOfTenMultiplier)}`
+    + `${field('uom', type.uom)}</ReadingType>`;
+}
+
+function mirrorXml(mirror: MirrorRecord, includeRoot = true): string {
+  const description = (value: string | undefined): string => value === undefined ? '' : `<description>${escapeXml(value)}</description>`;
+  const baseFields = (mirror.roleFlags !== undefined ? `<roleFlags>${escapeXml(mirror.roleFlags)}</roleFlags>` : '')
+    + (mirror.serviceCategoryKind !== undefined ? `<serviceCategoryKind>${mirror.serviceCategoryKind}</serviceCategoryKind>` : '')
+    + (mirror.status !== undefined ? `<status>${mirror.status}</status>` : '');
+  const readings = mirror.readings.map((reading) => `<MirrorMeterReading><mRID>${escapeXml(reading.mRID)}</mRID>`
+    + `${description(reading.description)}`
+    + (reading.latest
+      ? `<Reading><timePeriod><duration>${reading.latest.timePeriod.duration}</duration><start>${reading.latest.timePeriod.start}</start></timePeriod>`
+        + `<value>${reading.latest.value}</value></Reading>`
+      : '')
+    + `${readingTypeXml(reading.ReadingType)}</MirrorMeterReading>`).join('');
+  const inner = `<mRID>${escapeXml(mirror.mRID)}</mRID>${description(mirror.description)}${baseFields}`
+    + `<deviceLFDI>${escapeXml(mirror.deviceLfdi)}</deviceLFDI>${readings}<postRate>${REGISTERED_MIRROR_POST_RATE}</postRate>`;
+  return includeRoot ? `<MirrorUsagePoint href="${mirrorHref(mirror)}">${inner}</MirrorUsagePoint>` : inner;
+}
+
 function listDocument(request: Request, root: string, allItems: string[], pollRate: number): string {
   const { start, limit } = pagination(request);
   const items = allItems.slice(start, start + limit);
@@ -265,6 +348,12 @@ async function requireDeviceToken(domain: PartnerDomain, connectionId: string, t
   const device = await domain.deviceByToken(connectionId, token);
   if (!device) throw httpError(404, 'EndDevice not found');
   return device;
+}
+
+async function requireMirrorToken(domain: PartnerDomain, connectionId: string, token: string): Promise<MirrorRecord> {
+  const mirror = await domain.mirrorByToken(connectionId, token);
+  if (!mirror) throw httpError(404, 'MirrorUsagePoint not found');
+  return mirror;
 }
 
 async function requireProgramToken(domain: PartnerDomain, connectionId: string, token: string): Promise<ProgramRecord> {

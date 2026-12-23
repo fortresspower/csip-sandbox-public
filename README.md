@@ -246,9 +246,26 @@ library never hides a parsed snapshot across rounds.
 
 List discovery requests `l=500` when the advertised initial link omits a limit. `ResourceClient`
 still rejects pages over 500, more than 200,000 list items, link cycles, or more than 2,048 pages.
-`TelemetryPublisher.runDue()` deterministically spreads first-run work over each route's advertised
-300/600-second interval; direct `publish()` remains immediate. Telemetry source reads and sends are
+`TelemetryPublisher.runDue()` deterministically spreads first-run work over each route's effective
+interval. Direct `publish()` remains immediate. Telemetry source reads and sends are
 bounded at 32 concurrent effects, while enrollment and assignment remain capped at eight.
+
+By default, DERStatus uses unscaled percentages and decimal connection status values.
+Set `statusEncoding: 'standard'` on a discovered
+`TelemetryProfile` to send IEEE 2030.5-2018 status to the DER's advertised `DERStatusLink`.
+The publisher converts `stateOfChargePercent` to hundredths of a percent (57.3 becomes 5730)
+and encodes connection status and alarms as HexBinary bit fields.
+
+By default, the publisher groups meter readings on the pre-provisioned standard MirrorUsagePoint.
+Pass `{ registerReadingTypes: true }` as the third argument to `TelemetryPublisher.discover()` to
+register or reuse four MirrorUsagePoints per device for W, var, Hz and phase A-to-neutral V.
+Use the returned profiles with `runDue()` to POST each available reading with its registered mRID
+to its own Location at the advertised `postRate` (300 seconds if absent). If you configure
+`maxQueue`, allow at least seven jobs for this mode.
+
+To check server state after publication, use your `ResourceClient` instance. Call
+`mirrorUsagePoint(route.href)` for each entry in `profile.readingRoutes`. For standard status,
+call `derStatus(profile.derStatusHref, { encoding: 'standard' })` when the link is present.
 
 The checked-in [100,000-site scale evidence](docs/partner/client-core-scale-report.json) used
 500-item pages and injected 20 ms per telemetry write. It completed one staggered 60-second slice

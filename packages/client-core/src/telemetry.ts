@@ -1,21 +1,27 @@
+import { createHash } from 'node:crypto';
 import {
+  checkedReadingValue,
   Uom,
 } from '@fortress-csip/protocol';
-import { CsipError } from './types.js';
+import { CsipError, CsipProtocolError } from './types.js';
 import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
 import type {
+  TelemetryMeterField,
   TelemetryProfile,
   TelemetryPublishResult,
   TelemetryQuarantineEntry,
+  TelemetryReadingRoute,
   TelemetrySample,
   TelemetrySource,
 } from './telemetry-types.js';
 import type {
   CsipDerCapability,
   CsipDerStatus,
+  CsipDerStatusEncoding,
   CsipMirrorMeterReading,
   CsipMirrorUsagePoint,
+  CsipReadingType,
 } from './wire-types.js';
 import {
   mapConcurrent,
@@ -30,15 +36,57 @@ export const DEFAULT_MAX_TELEMETRY_QUEUE = 2_000;
 export const DEFAULT_TELEMETRY_CONCURRENCY = 32;
 export const MAX_TELEMETRY_CONCURRENCY = 32;
 const MAX_JOBS_PER_PROFILE = 4;
+/** DERStatus, DERCapability, extensions and one job per registered reading route. */
+const MAX_JOBS_PER_ROUTED_PROFILE = 7;
+
+const TELEMETRY_METER_FIELDS: readonly TelemetryMeterField[] = ['activePowerW', 'reactivePowerVar', 'frequencyHz', 'voltageV'];
+
+/** Reading types registered per device. Values are sent as integers scaled by powerOfTenMultiplier. */
+const READING_DEFINITIONS: Readonly<Record<TelemetryMeterField, { description: string; readingType: CsipReadingType }>> = {
+  activePowerW: { description: 'Active power', readingType: { uom: Uom.W, dataQualifier: 12, powerOfTenMultiplier: 0 } },
+  reactivePowerVar: { description: 'Reactive power', readingType: { uom: Uom.var, dataQualifier: 12, powerOfTenMultiplier: 0 } },
+  frequencyHz: { description: 'Frequency', readingType: { uom: Uom.Hz, dataQualifier: 12, powerOfTenMultiplier: -2 } },
+  voltageV: {
+    description: 'Phase A-to-neutral voltage',
+    // PhaseCode 129 is phase A to neutral.
+    readingType: { uom: Uom.Voltage, dataQualifier: 12, phase: 129, powerOfTenMultiplier: -1 },
+  },
+};
 
 type TelemetryJob =
   | { id: string; lFDI: string; timestamp: number; kind: 'mup'; href: string; payload: CsipMirrorUsagePoint }
-  | { id: string; lFDI: string; timestamp: number; kind: 'status'; href: string; payload: CsipDerStatus }
+  | { id: string; lFDI: string; timestamp: number; kind: 'reading'; href: string; payload: CsipMirrorMeterReading }
+  | {
+    id: string; lFDI: string; timestamp: number; kind: 'status'; href: string; payload: CsipDerStatus;
+    encoding: CsipDerStatusEncoding;
+  }
   | { id: string; lFDI: string; timestamp: number; kind: 'capability'; href: string; payload: CsipDerCapability };
 
 interface TelemetryLanes {
   standard: boolean;
   extensions: boolean;
+  readings: ReadonlySet<TelemetryMeterField>;
+}
+
+/** A route change can invalidate pending readings for either the device or a reassigned Location. */
+interface ActiveReadingRoutes {
+  lFDIs: ReadonlySet<string>;
+  hrefs: ReadonlySet<string>;
+  routes: ReadonlySet<string>;
+}
+
+/** Stable, schema-valid (HexBinary128) mRIDs for one device's reading type. */
+export function telemetryReadingIdentity(
+  lFDI: string,
+  field: TelemetryMeterField,
+): { usagePointMrid: string; readingMrid: string } {
+  if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError(`eligible telemetry LFDI is invalid: ${lFDI}`);
+  const mrid = (part: string): string => createHash('sha256')
+    .update(`csip-reading-route\0${lFDI}\0${field}\0${part}`)
+    .digest('hex')
+    .slice(0, 32)
+    .toUpperCase();
+  return { usagePointMrid: mrid('usage-point'), readingMrid: mrid('reading') };
 }
 
 interface TelemetryDrainOutcome {
@@ -62,6 +110,13 @@ export interface TelemetryPublisherOptions {
 
 export interface TelemetryDiscoveryOptions extends CsipWorkOptions {
   snapshot?: EndDeviceFleetSnapshot;
+  /**
+   * Register one MirrorUsagePoint per device and reading type (W, var, Hz, V) on the discovered
+   * MirrorUsagePointListLink, reusing definitions that already exist, and publish meter values there
+   * instead of on a pre-provisioned standard MirrorUsagePoint. Pre-provisioned and extension
+   * MirrorUsagePoints are left as they are. Off by default so existing deployments see no new writes.
+   */
+  registerReadingTypes?: boolean;
 }
 
 export interface TelemetryPublishOptions extends CsipWorkOptions {
@@ -109,6 +164,12 @@ export class TelemetryPublisher {
     }
   }
 
+  #requireRoutedQueue(): void {
+    if (this.#maxQueue < MAX_JOBS_PER_ROUTED_PROFILE) {
+      throw new CsipDiscoveryError(`maxQueue must be at least ${MAX_JOBS_PER_ROUTED_PROFILE} for reading routes`);
+    }
+  }
+
   async discover(
     deviceCapabilityHref: string,
     eligibleLFDIs: ReadonlySet<string>,
@@ -118,6 +179,8 @@ export class TelemetryPublisher {
     if (eligibleLFDIs.size > this.#maxProfiles) {
       throw new CsipDiscoveryError(`telemetry discovery exceeded the ${this.#maxProfiles}-profile limit`);
     }
+    const register = options.registerReadingTypes === true;
+    if (register) this.#requireRoutedQueue();
     const fleet = options.snapshot
       ? this.#resources.requireEndDeviceFleet(deviceCapabilityHref, options.snapshot)
       : await this.#resources.endDeviceFleet(deviceCapabilityHref);
@@ -126,11 +189,18 @@ export class TelemetryPublisher {
       throw new CsipDiscoveryError('telemetry discovery requires EndDeviceListLink and MirrorUsagePointListLink');
     }
     const endDevices = fleet.endDevices;
-    const usagePoints = await this.#resources.mirrorUsagePoints(capability.MirrorUsagePointListLink);
+    const usagePointListHref = capability.MirrorUsagePointListLink;
+    const usagePoints = await this.#resources.mirrorUsagePoints(usagePointListHref);
     const devicesByLfdi = new Map<string, (typeof endDevices)[number] | null>();
     for (const device of endDevices) {
       const lFDI = tryNormalizeLfdi(device.lFDI) ?? device.lFDI;
       devicesByLfdi.set(lFDI, devicesByLfdi.has(lFDI) ? null : device);
+    }
+    // Registered reading routes are recognized by their stable mRIDs, so they never make a
+    // pre-provisioned standard MirrorUsagePoint look ambiguous.
+    const ownedMrids = new Set<string>();
+    for (const lFDI of eligibleLFDIs) {
+      for (const field of TELEMETRY_METER_FIELDS) ownedMrids.add(telemetryReadingIdentity(lFDI, field).usagePointMrid);
     }
     interface UsagePointRoute {
       href?: string;
@@ -145,6 +215,7 @@ export class TelemetryPublisher {
     }
     const usagePointsByLfdi = new Map<string, UsagePointRoutes>();
     for (const usagePoint of usagePoints) {
+      if (ownedMrids.has(usagePoint.mRID)) continue;
       const deviceLfdi = tryNormalizeLfdi(usagePoint.deviceLFDI) ?? usagePoint.deviceLFDI;
       const routes = usagePointsByLfdi.get(deviceLfdi) ?? {};
       const route: UsagePointRoute = {
@@ -159,6 +230,7 @@ export class TelemetryPublisher {
       else routes.standard = route;
       usagePointsByLfdi.set(deviceLfdi, routes);
     }
+    let registered = register ? this.#indexReadingRoutes(usagePoints, ownedMrids) : undefined;
     usagePoints.length = 0;
     const derReads = new Map<string, Promise<Awaited<ReturnType<ResourceClient['ders']>>>>();
     const readDers = (href: string): Promise<Awaited<ReturnType<ResourceClient['ders']>>> => {
@@ -170,24 +242,28 @@ export class TelemetryPublisher {
       }
       return pending;
     };
-    return mapConcurrent([...eligibleLFDIs], this.#concurrency, async (lFDI): Promise<TelemetryProfile> => {
+    interface Registration {
+      field: TelemetryMeterField;
+      location?: string;
+      error?: unknown;
+    }
+    const discovered = await mapConcurrent([...eligibleLFDIs], this.#concurrency, async (lFDI) => {
       throwIfAborted(options.signal);
-      if (!isCanonicalLfdi(lFDI)) throw new CsipDiscoveryError(`eligible telemetry LFDI is invalid: ${lFDI}`);
       const device = devicesByLfdi.get(lFDI);
       if (!device) throw new CsipDiscoveryError(`telemetry requires one EndDevice for LFDI ${lFDI}`);
       const routes = usagePointsByLfdi.get(lFDI);
-      const standard = routes?.standard;
+      const standard = register ? undefined : routes?.standard;
       const extension = routes?.extension;
-      if (!standard || routes?.standardAmbiguous || routes?.extensionAmbiguous) {
+      if ((!register && (!standard || routes?.standardAmbiguous)) || routes?.extensionAmbiguous) {
         throw new CsipDiscoveryError(`telemetry MUP routes are missing or ambiguous for LFDI ${lFDI}`);
       }
-      if (!standard.href) throw new CsipDiscoveryError(`standard MUP has no href for LFDI ${lFDI}`);
+      if (standard && !standard.href) throw new CsipDiscoveryError(`standard MUP has no href for LFDI ${lFDI}`);
       if (extension && !extension.href) {
         throw new CsipDiscoveryError(`extension MUP has no href for LFDI ${lFDI}`);
       }
-      this.#resources.canonicalHref(standard.href);
+      if (standard?.href) this.#resources.canonicalHref(standard.href);
       if (extension?.href) this.#resources.canonicalHref(extension.href);
-      const advertisedRate = standard.postRate ?? MIN_TELEMETRY_INTERVAL_SECONDS;
+      const advertisedRate = standard?.postRate ?? MIN_TELEMETRY_INTERVAL_SECONDS;
       if (!Number.isSafeInteger(advertisedRate) || advertisedRate <= 0) {
         throw new CsipDiscoveryError(`standard MUP has invalid postRate for LFDI ${lFDI}`);
       }
@@ -210,12 +286,30 @@ export class TelemetryPublisher {
         if (derStatusHref) this.#resources.canonicalHref(derStatusHref);
         if (derCapabilityHref) this.#resources.canonicalHref(derCapabilityHref);
       }
-      return {
+      // Only definitions that the server does not already hold are created.
+      const registrations: Registration[] = [];
+      if (registered) {
+        for (const field of TELEMETRY_METER_FIELDS) {
+          if (registered.byMrid.has(telemetryReadingIdentity(lFDI, field).usagePointMrid)) continue;
+          throwIfAborted(options.signal);
+          try {
+            registrations.push({
+              field,
+              location: await this.#resources.registerMirrorUsagePoint(usagePointListHref, readingDefinition(lFDI, field)),
+            });
+          } catch (error) {
+            const lookup = (error instanceof CsipError && error.retryable)
+              || (error instanceof CsipProtocolError && (error.status === 204 || error.status === 409));
+            if (!lookup) throw error;
+            registrations.push({ field, error });
+          }
+        }
+      }
+      const profile: TelemetryProfile = {
         lFDI,
         intervalSeconds: Math.max(MIN_TELEMETRY_INTERVAL_SECONDS, advertisedRate),
         rateClamped: advertisedRate < MIN_TELEMETRY_INTERVAL_SECONDS,
-        standardMupHref: standard.href,
-        standardMupMrid: standard.mRID,
+        ...(standard?.href ? { standardMupHref: standard.href, standardMupMrid: standard.mRID } : {}),
         ...(extension?.href ? {
           extensionMupHref: extension.href,
           extensionMupMrid: extension.mRID,
@@ -224,7 +318,96 @@ export class TelemetryPublisher {
         ...(derStatusHref ? { derStatusHref } : {}),
         ...(derCapabilityHref ? { derCapabilityHref } : {}),
       };
+      return { profile, registrations };
     }, options.signal);
+    if (!registered) return discovered.map(({ profile }) => profile);
+
+    if (discovered.some(({ registrations }) => registrations.length > 0)) {
+      // Registration dropped the cached list pages; this reread is the server's inventory after it.
+      throwIfAborted(options.signal);
+      registered = this.#indexReadingRoutes(await this.#resources.mirrorUsagePoints(usagePointListHref), ownedMrids);
+    }
+    const inventory = registered;
+    const routeHrefs = new Set<string>();
+    return discovered.map(({ profile, registrations }) => {
+      const readingRoutes = TELEMETRY_METER_FIELDS.map((field) => {
+        const registration = registrations.find((entry) => entry.field === field);
+        const route = this.#readingRoute(profile.lFDI, field, inventory, registration);
+        if (routeHrefs.has(route.href)) {
+          throw new CsipDiscoveryError(`reading route Location ${route.href} is reused`);
+        }
+        routeHrefs.add(route.href);
+        return route;
+      });
+      return { ...profile, readingRoutes };
+    });
+  }
+
+  /** Indexes the inventory's registered reading routes by usage point mRID, with every user of each href. */
+  #indexReadingRoutes(
+    usagePoints: readonly CsipMirrorUsagePoint[],
+    ownedMrids: ReadonlySet<string>,
+  ): ReadingRouteInventory {
+    const byMrid = new Map<string, CsipMirrorUsagePoint[]>();
+    const hrefUsers = new Map<string, Set<string>>();
+    for (const usagePoint of usagePoints) {
+      if (usagePoint.href) {
+        let href: string | undefined;
+        try {
+          href = this.#resources.canonicalHref(usagePoint.href);
+        } catch {
+          // An unusable href cannot collide with a usable reading route; it is never followed.
+        }
+        if (href) hrefUsers.set(href, (hrefUsers.get(href) ?? new Set()).add(usagePoint.mRID));
+      }
+      if (ownedMrids.has(usagePoint.mRID)) byMrid.set(usagePoint.mRID, [...(byMrid.get(usagePoint.mRID) ?? []), usagePoint]);
+    }
+    return { byMrid, hrefUsers };
+  }
+
+  #readingRoute(
+    lFDI: string,
+    field: TelemetryMeterField,
+    inventory: ReadingRouteInventory,
+    registration: { location?: string; error?: unknown } | undefined,
+  ): TelemetryReadingRoute {
+    const { usagePointMrid, readingMrid } = telemetryReadingIdentity(lFDI, field);
+    const matches = inventory.byMrid.get(usagePointMrid) ?? [];
+    if (matches.length === 0) {
+      if (registration?.error !== undefined) throw registration.error;
+      throw new CsipDiscoveryError(registration?.location
+        ? `registered ${field} MirrorUsagePoint at ${registration.location} is missing from the server inventory for LFDI ${lFDI}`
+        : `${field} MirrorUsagePoint is missing for LFDI ${lFDI}`);
+    }
+    if (matches.length > 1) throw new CsipDiscoveryError(`${field} MirrorUsagePoint is ambiguous for LFDI ${lFDI}`);
+    const [usagePoint] = matches;
+    if ((tryNormalizeLfdi(usagePoint.deviceLFDI) ?? usagePoint.deviceLFDI) !== lFDI) {
+      throw new CsipDiscoveryError(`${field} MirrorUsagePoint ${usagePointMrid} belongs to another device`);
+    }
+    const expected = READING_DEFINITIONS[field].readingType;
+    const readings = [...usagePoint.MirrorMeterReadings, ...(usagePoint.MirrorMeterReadingDefinitions ?? [])]
+      .filter((reading) => reading.mRID === readingMrid);
+    const conflicting = readings.length === 0 || readings.some(({ ReadingType: type }) => type.uom !== expected.uom
+      || (type.phase ?? 0) !== (expected.phase ?? 0)
+      || (type.powerOfTenMultiplier ?? 0) !== (expected.powerOfTenMultiplier ?? 0));
+    if (conflicting) {
+      throw new CsipDiscoveryError(`${field} MirrorUsagePoint ${usagePointMrid} does not hold the expected reading definition`);
+    }
+    const listedHref = usagePoint.href ? this.#resources.canonicalHref(usagePoint.href) : undefined;
+    if (registration?.location && listedHref && listedHref !== registration.location) {
+      throw new CsipDiscoveryError(`${field} registration Location ${registration.location} does not match the server inventory`);
+    }
+    const href = registration?.location ?? listedHref;
+    if (!href) throw new CsipDiscoveryError(`${field} MirrorUsagePoint has no href for LFDI ${lFDI}`);
+    const users = inventory.hrefUsers.get(href);
+    if (users && [...users].some((mRID) => mRID !== usagePointMrid)) {
+      throw new CsipDiscoveryError(`reading route Location ${href} is reused by another MirrorUsagePoint`);
+    }
+    const intervalSeconds = usagePoint.postRate ?? MIN_TELEMETRY_INTERVAL_SECONDS;
+    if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds <= 0) {
+      throw new CsipDiscoveryError(`${field} MirrorUsagePoint has invalid postRate for LFDI ${lFDI}`);
+    }
+    return { field, href, usagePointMrid, readingMrid, intervalSeconds };
   }
 
   async runDue(
@@ -234,12 +417,16 @@ export class TelemetryPublisher {
     if (profiles.length > this.#maxProfiles) {
       throw new CsipDiscoveryError(`telemetry publication exceeded the ${this.#maxProfiles}-profile limit`);
     }
+    const routed = profiles.some((profile) => profile.readingRoutes !== undefined);
+    if (routed) this.#requireRoutedQueue();
     const eligibleLFDIs = options.eligibleLFDIs ?? new Set(profiles.map(({ lFDI }) => lFDI));
     const publishOptions = { ...options, eligibleLFDIs };
+    const active = activeReadingRoutes(profiles);
     const total = emptyResult();
     const attempted = new Set<string>();
-    addResult(total, await this.#retryPending(attempted, publishOptions));
-    const batchSize = Math.min(this.#workBatchSize, Math.max(1, Math.floor(this.#maxQueue / MAX_JOBS_PER_PROFILE)));
+    addResult(total, await this.#retryPending(attempted, publishOptions, active));
+    const jobsPerProfile = routed ? MAX_JOBS_PER_ROUTED_PROFILE : MAX_JOBS_PER_PROFILE;
+    const batchSize = Math.min(this.#workBatchSize, Math.floor(this.#maxQueue / jobsPerProfile));
     for (let offset = 0; offset < profiles.length; offset += batchSize) {
       throwIfAborted(options.signal);
       const batch = profiles.slice(offset, offset + batchSize);
@@ -247,11 +434,16 @@ export class TelemetryPublisher {
         const now = this.#now();
         const standardKey = `${profile.lFDI}:standard`;
         const extensionKey = `${profile.lFDI}:extensions`;
-        const standardDue = this.#isRunDue(standardKey, now, profile.intervalSeconds);
+        const standardDue = (profile.standardMupHref !== undefined || profile.derStatusHref !== undefined
+          || profile.derCapabilityHref !== undefined) && this.#isRunDue(standardKey, now, profile.intervalSeconds);
         const extensionsDue = profile.extensionMupHref !== undefined
           && this.#isRunDue(extensionKey, now, profile.extensionIntervalSeconds ?? MIN_TELEMETRY_INTERVAL_SECONDS);
-        return standardDue || extensionsDue
-          ? [{ profile, now, standardKey, extensionKey, lanes: { standard: standardDue, extensions: extensionsDue } }]
+        const readings = new Set<TelemetryMeterField>();
+        for (const route of profile.readingRoutes ?? []) {
+          if (this.#isRunDue(readingRunKey(profile.lFDI, route), now, route.intervalSeconds)) readings.add(route.field);
+        }
+        return standardDue || extensionsDue || readings.size > 0
+          ? [{ profile, now, standardKey, extensionKey, lanes: { standard: standardDue, extensions: extensionsDue, readings } }]
           : [];
       });
       let samples: ReadonlyMap<string, TelemetrySample | Error> | undefined;
@@ -263,7 +455,7 @@ export class TelemetryPublisher {
             this.#quarantineEntry({ lFDI: profile.lFDI, reason: errorMessage(error) });
           }
           total.quarantined += due.length;
-          addResult(total, await this.#retryPending(attempted, publishOptions));
+          addResult(total, await this.#retryPending(attempted, publishOptions, active));
           continue;
         }
       }
@@ -281,21 +473,26 @@ export class TelemetryPublisher {
         if (result.backpressured === 0) {
           if (lanes.standard) this.#lastRun.set(standardKey, now);
           if (lanes.extensions) this.#lastRun.set(extensionKey, now);
+          for (const route of profile.readingRoutes ?? []) {
+            if (lanes.readings.has(route.field)) this.#lastRun.set(readingRunKey(profile.lFDI, route), now);
+          }
         }
         return result;
       }, options.signal);
       for (const result of queued) addResult(total, result);
-      addResult(total, await this.#retryPending(attempted, publishOptions));
+      addResult(total, await this.#retryPending(attempted, publishOptions, active));
     }
     return total;
   }
 
   async publish(profile: TelemetryProfile, options: TelemetryPublishOptions = {}): Promise<TelemetryPublishResult> {
-    const queued = await this.#queue(profile, { standard: true, extensions: true });
-    const flushed = await this.#retryPending(new Set<string>(), {
-      ...options,
-      eligibleLFDIs: options.eligibleLFDIs ?? new Set([profile.lFDI]),
-    });
+    if (profile.readingRoutes !== undefined) this.#requireRoutedQueue();
+    const publishOptions = { ...options, eligibleLFDIs: options.eligibleLFDIs ?? new Set([profile.lFDI]) };
+    const active = activeReadingRoutes([profile]);
+    this.#prunePending(publishOptions, active);
+    const readings = new Set((profile.readingRoutes ?? []).map(({ field }) => field));
+    const queued = await this.#queue(profile, { standard: true, extensions: true, readings });
+    const flushed = await this.#retryPending(new Set<string>(), publishOptions, active);
     addResult(queued, flushed);
     return queued;
   }
@@ -332,16 +529,20 @@ export class TelemetryPublisher {
     return this.#retryPending(new Set<string>(), options);
   }
 
-  async #retryPending(attempted: Set<string>, options: TelemetryPublishOptions): Promise<TelemetryPublishResult> {
+  async #retryPending(
+    attempted: Set<string>,
+    options: TelemetryPublishOptions,
+    active?: ActiveReadingRoutes,
+  ): Promise<TelemetryPublishResult> {
     if (this.#drainPromise) {
       const joined = await this.#drainPromise;
       for (const id of joined.attempted) attempted.add(id);
-      const followup = await this.#retryPending(attempted, options);
+      const followup = await this.#retryPending(attempted, options, active);
       const result = { ...joined.result };
       addResult(result, followup);
       return result;
     }
-    const drain = this.#performDrain(attempted, options);
+    const drain = this.#performDrain(attempted, options, active);
     const locked = drain.finally(() => {
       if (this.#drainPromise === locked) this.#drainPromise = undefined;
     });
@@ -349,15 +550,24 @@ export class TelemetryPublisher {
     return (await locked).result;
   }
 
-  async #performDrain(attempted: Set<string>, options: TelemetryPublishOptions): Promise<TelemetryDrainOutcome> {
+  #prunePending(options: TelemetryPublishOptions, active?: ActiveReadingRoutes): void {
+    throwIfAborted(options.signal);
+    for (const [id, job] of this.#pending) {
+      const ineligible = options.eligibleLFDIs && !options.eligibleLFDIs.has(job.lFDI);
+      const obsolete = active && job.kind === 'reading' && (active.lFDIs.has(job.lFDI) || active.hrefs.has(job.href))
+        && !active.routes.has(readingRouteKey(job.lFDI, job.href, job.payload.mRID));
+      if (ineligible || obsolete) this.#pending.delete(id);
+    }
+  }
+
+  async #performDrain(
+    attempted: Set<string>,
+    options: TelemetryPublishOptions,
+    active?: ActiveReadingRoutes,
+  ): Promise<TelemetryDrainOutcome> {
     const result = emptyResult();
     while (true) {
-      throwIfAborted(options.signal);
-      if (options.eligibleLFDIs) {
-        for (const [id, job] of this.#pending) {
-          if (!options.eligibleLFDIs.has(job.lFDI)) this.#pending.delete(id);
-        }
-      }
+      this.#prunePending(options, active);
       const jobs = [...this.#pending.values()].filter((job) => !attempted.has(job.id));
       if (jobs.length === 0) return { result, attempted };
       for (const job of jobs) attempted.add(job.id);
@@ -395,7 +605,8 @@ export class TelemetryPublisher {
 
   async #send(job: TelemetryJob): Promise<void> {
     if (job.kind === 'mup') await this.#resources.postMirrorUsagePoint(job.href, job.payload);
-    else if (job.kind === 'status') await this.#resources.putDerStatus(job.href, job.payload);
+    else if (job.kind === 'reading') await this.#resources.postMirrorMeterReading(job.href, job.payload);
+    else if (job.kind === 'status') await this.#resources.putDerStatus(job.href, job.payload, { encoding: job.encoding });
     else await this.#resources.putDerCapability(job.href, job.payload);
   }
 
@@ -427,12 +638,29 @@ function validateSample(sample: TelemetrySample): TelemetrySample {
     const value = sample[field];
     if (value !== undefined && !Number.isFinite(value)) throw new Error(`${field} must be finite`);
   }
+  for (const [part, value] of Object.entries(sample.timestamps ?? {})) {
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new Error(`timestamps.${part} must be a non-negative safe integer`);
+    }
+  }
   if (sample.status) {
-    for (const [field, value] of Object.entries(sample.status)) {
+    const { manufacturerStatus, ...numeric } = sample.status;
+    for (const [field, value] of Object.entries(numeric)) {
       if (value !== undefined && !Number.isFinite(value)) throw new Error(`status.${field} must be finite`);
     }
     const soc = sample.status.stateOfChargePercent;
     if (soc !== undefined && (soc < 0 || soc > 100)) throw new Error('status.stateOfChargePercent must be between 0 and 100');
+    // These are IEEE 2030.5 UInt8 values; anything else would be misread or rejected by the server.
+    for (const field of ['localControlModeStatus', 'inverterStatus', 'storageModeStatus'] as const) {
+      const value = sample.status[field];
+      if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 255)) {
+        throw new Error(`status.${field} must be an integer between 0 and 255`);
+      }
+    }
+    // String6 in the schema: truncating would send a status the device never reported.
+    if (manufacturerStatus !== undefined && (typeof manufacturerStatus !== 'string' || [...manufacturerStatus].length > 6)) {
+      throw new Error('status.manufacturerStatus must be a string of at most 6 characters');
+    }
   }
   if (sample.capability) {
     for (const [field, value] of Object.entries(sample.capability)) {
@@ -448,10 +676,15 @@ function validateSample(sample: TelemetrySample): TelemetrySample {
   return sample;
 }
 
+function partTime(sample: TelemetrySample, part: TelemetryMeterField | 'status'): number {
+  return sample.timestamps?.[part] ?? sample.timestamp;
+}
+
 function buildJobs(profile: TelemetryProfile, sample: TelemetrySample, lanes: TelemetryLanes): TelemetryJob[] {
   const jobs: TelemetryJob[] = [];
-  const standardReadings = standardMeterReadings(sample);
+  const standardReadings = profile.readingRoutes ? [] : standardMeterReadings(sample);
   if (lanes.standard && standardReadings.length > 0) {
+    if (!profile.standardMupHref || !profile.standardMupMrid) throw new Error('standard telemetry has no discovered standard MUP');
     jobs.push({
       id: `${profile.lFDI}:${sample.timestamp}:standard`,
       lFDI: profile.lFDI,
@@ -465,14 +698,38 @@ function buildJobs(profile: TelemetryProfile, sample: TelemetrySample, lanes: Te
       },
     });
   }
-  if (lanes.standard && sample.status && profile.derStatusHref) {
+  for (const route of profile.readingRoutes ?? []) {
+    const value = sample[route.field];
+    if (!lanes.readings.has(route.field) || value === undefined) continue;
+    const { readingType } = READING_DEFINITIONS[route.field];
+    const time = partTime(sample, route.field);
     jobs.push({
-      id: `${profile.lFDI}:${sample.timestamp}:status`,
+      id: `${profile.lFDI}:${time}:reading:${route.readingMrid}:${route.href}`,
       lFDI: profile.lFDI,
-      timestamp: sample.timestamp,
+      timestamp: time,
+      kind: 'reading',
+      href: route.href,
+      payload: {
+        mRID: route.readingMrid,
+        ReadingType: readingType,
+        Reading: {
+          timePeriod: { start: time, duration: 0 },
+          value: checkedReadingValue(Math.round(value * 10 ** -(readingType.powerOfTenMultiplier ?? 0))),
+        },
+      },
+    });
+  }
+  if (lanes.standard && sample.status && profile.derStatusHref) {
+    const time = partTime(sample, 'status');
+    const encoding = profile.statusEncoding ?? 'legacy';
+    jobs.push({
+      id: `${profile.lFDI}:${time}:status`,
+      lFDI: profile.lFDI,
+      timestamp: time,
       kind: 'status',
       href: profile.derStatusHref,
-      payload: statusPayload(sample),
+      payload: statusPayload(sample, encoding),
+      encoding,
     });
   }
   if (lanes.standard && sample.capability && profile.derCapabilityHref) {
@@ -526,31 +783,62 @@ function stableOffset(value: string, modulo: number): number {
 
 function standardMeterReadings(sample: TelemetrySample): CsipMirrorMeterReading[] {
   const readings: CsipMirrorMeterReading[] = [];
-  const add = (mRID: string, description: string, uom: CsipMirrorMeterReading['ReadingType']['uom'], value: number | undefined, multiplier = 0): void => {
+  const add = (
+    field: TelemetryMeterField,
+    mRID: string,
+    description: string,
+    uom: CsipMirrorMeterReading['ReadingType']['uom'],
+    value: number | undefined,
+    multiplier = 0,
+  ): void => {
     if (value === undefined) return;
     readings.push({
       mRID,
       description,
       ReadingType: { uom, dataQualifier: 12, powerOfTenMultiplier: multiplier },
-      Reading: { timePeriod: { start: sample.timestamp, duration: 0 }, value },
+      Reading: { timePeriod: { start: partTime(sample, field), duration: 0 }, value },
     });
   };
-  add('csip-active-power', 'Active power', Uom.W, sample.activePowerW);
-  add('csip-reactive-power', 'Reactive power', Uom.var, sample.reactivePowerVar);
-  add('csip-frequency', 'Frequency', Uom.Hz, sample.frequencyHz === undefined ? undefined : Math.round(sample.frequencyHz * 100), -2);
-  add('csip-voltage', 'Phase voltage', Uom.Voltage, sample.voltageV === undefined ? undefined : Math.round(sample.voltageV * 10), -1);
+  add('activePowerW', 'csip-active-power', 'Active power', Uom.W, sample.activePowerW);
+  add('reactivePowerVar', 'csip-reactive-power', 'Reactive power', Uom.var, sample.reactivePowerVar);
+  add('frequencyHz', 'csip-frequency', 'Frequency', Uom.Hz, sample.frequencyHz === undefined ? undefined : Math.round(sample.frequencyHz * 100), -2);
+  add('voltageV', 'csip-voltage', 'Phase voltage', Uom.Voltage, sample.voltageV === undefined ? undefined : Math.round(sample.voltageV * 10), -1);
   return readings;
 }
 
-function statusPayload(sample: TelemetrySample): CsipDerStatus {
+/**
+ * `legacy` keeps the original document. `standard` sends state of charge in hundredths of a percent,
+ * connect status and alarms as IEEE 2030.5 bit fields, and timestamps all status values except alarms.
+ * The four newer statuses always carry the schema's dateTime. Absent values are never filled in.
+ */
+function statusPayload(sample: TelemetrySample, encoding: CsipDerStatusEncoding): CsipDerStatus {
   const status = sample.status!;
+  const dateTime = partTime(sample, 'status');
+  const standard = encoding === 'standard';
+  const original = <T>(value: T) => standard ? { dateTime, value } : { value };
+  const stamped = <T>(value: T) => ({ dateTime, value });
+  if (standard) {
+    for (const [field, octets] of [
+      ['operationalMode', 1], ['connectionStatus', 1], ['storageConnectionStatus', 1], ['alarms', 4],
+    ] as const) {
+      const value = status[field];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value >= 2 ** (8 * octets))) {
+        throw new Error(`status.${field} must be an unsigned ${8 * octets}-bit integer for the standard encoding`);
+      }
+    }
+  }
+  const soc = status.stateOfChargePercent;
   return {
-    readingTime: sample.timestamp,
-    ...(status.operationalMode !== undefined ? { operationalModeStatus: { value: status.operationalMode } } : {}),
-    ...(status.connectionStatus !== undefined ? { genConnectStatus: { value: status.connectionStatus } } : {}),
+    readingTime: dateTime,
+    ...(status.operationalMode !== undefined ? { operationalModeStatus: original(status.operationalMode) } : {}),
+    ...(status.connectionStatus !== undefined ? { genConnectStatus: original(status.connectionStatus) } : {}),
     ...(status.alarms !== undefined ? { alarmStatus: { value: status.alarms } } : {}),
-    ...(status.stateOfChargePercent !== undefined ? { stateOfChargeStatus: { value: status.stateOfChargePercent } } : {}),
-    ...(status.storageConnectionStatus !== undefined ? { storConnectStatus: { value: status.storageConnectionStatus } } : {}),
+    ...(soc !== undefined ? { stateOfChargeStatus: original(standard ? Math.round(soc * 100) : soc) } : {}),
+    ...(status.storageConnectionStatus !== undefined ? { storConnectStatus: original(status.storageConnectionStatus) } : {}),
+    ...(status.localControlModeStatus !== undefined ? { localControlModeStatus: stamped(status.localControlModeStatus) } : {}),
+    ...(status.manufacturerStatus !== undefined ? { manufacturerStatus: stamped(status.manufacturerStatus) } : {}),
+    ...(status.inverterStatus !== undefined ? { inverterStatus: stamped(status.inverterStatus) } : {}),
+    ...(status.storageModeStatus !== undefined ? { storageModeStatus: stamped(status.storageModeStatus) } : {}),
   };
 }
 
@@ -579,4 +867,49 @@ function addResult(target: TelemetryPublishResult, source: TelemetryPublishResul
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+interface ReadingRouteInventory {
+  byMrid: ReadonlyMap<string, readonly CsipMirrorUsagePoint[]>;
+  /** Usage point mRIDs listed at each canonical href. */
+  hrefUsers: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function readingDefinition(lFDI: string, field: TelemetryMeterField): CsipMirrorUsagePoint {
+  const { usagePointMrid, readingMrid } = telemetryReadingIdentity(lFDI, field);
+  const { description, readingType } = READING_DEFINITIONS[field];
+  return {
+    mRID: usagePointMrid,
+    description,
+    roleFlags: '0049',
+    serviceCategoryKind: 0,
+    status: 1,
+    deviceLFDI: lFDI,
+    MirrorMeterReadings: [],
+    MirrorMeterReadingDefinitions: [{ mRID: readingMrid, description, ReadingType: readingType }],
+  };
+}
+
+function readingRunKey(lFDI: string, route: TelemetryReadingRoute): string {
+  return `${lFDI}:reading:${route.readingMrid}`;
+}
+
+function readingRouteKey(lFDI: string, href: string, readingMrid: string): string {
+  return `${lFDI}\0${href}\0${readingMrid}`;
+}
+
+function activeReadingRoutes(profiles: readonly TelemetryProfile[]): ActiveReadingRoutes {
+  const routes = new Set<string>();
+  const hrefs = new Set<string>();
+  for (const profile of profiles) {
+    for (const route of profile.readingRoutes ?? []) {
+      const expected = telemetryReadingIdentity(profile.lFDI, route.field);
+      if (route.usagePointMrid !== expected.usagePointMrid || route.readingMrid !== expected.readingMrid) {
+        throw new CsipDiscoveryError(`telemetry reading route does not match device and field: ${route.field}`);
+      }
+      hrefs.add(route.href);
+      routes.add(readingRouteKey(profile.lFDI, route.href, route.readingMrid));
+    }
+  }
+  return { lFDIs: new Set(profiles.map(({ lFDI }) => lFDI)), hrefs, routes };
 }
