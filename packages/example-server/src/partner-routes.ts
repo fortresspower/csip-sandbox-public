@@ -3,14 +3,19 @@ import {
   parseDERCapability,
   parseDERControlResponse,
   parseDERStatus,
-  parseEndDevice,
+  parseEndDeviceRegistration,
   parseMirrorMeterReading,
   parseMirrorUsagePoint,
+  sfdiFromLfdi,
+  serializeDefaultDERControl,
+  serializeDERControl,
+  serializeDERCurve,
   type DERControl,
+  type DERControlBase,
   type ReadingType,
 } from '@fortress-csip/protocol';
-import { PartnerDomain, opaqueToken } from './partner-domain.js';
-import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord } from './persistence/port.js';
+import { PartnerDomain, belongsToProgram, isLegacyProgram, opaqueToken } from './partner-domain.js';
+import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord, StoredSetting } from './persistence/port.js';
 
 /** postRate advertised on client-registered MirrorUsagePoints. */
 const REGISTERED_MIRROR_POST_RATE = 60;
@@ -48,10 +53,21 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 
   router.post('/r/:connectionToken/devices', route(async (request, response) => {
     const connectionId = await requireConnectionToken(domain, resolveConnection, request);
-    const parsed = parseXml('EndDevice', () => parseEndDevice(bodyText(request)));
+    const parsed = parseXml('EndDevice', () => parseEndDeviceRegistration(bodyText(request)));
     if (!/^[0-9a-f]{40}$/.test(parsed.lFDI)) {
       throw httpError(422, 'EndDevice LFDI must be 40 lowercase hexadecimal characters');
     }
+    const refuse = (reason: string) => {
+      response.status(400).type('text/plain').send(reason);
+    };
+    if (!parsed.sFDI) return refuse('sFDI is required.');
+    if (!parsed.changedTime) return refuse('changedTime is required.');
+    if (!/^\+?\d+$/.test(parsed.sFDI) || Number(parsed.sFDI) !== sfdiFromLfdi(parsed.lFDI)) {
+      return refuse('sFDI does not match lFDI.');
+    }
+    if (!/^[+-]?\d+$/.test(parsed.changedTime)) return refuse('changedTime must be an integer.');
+    const time = BigInt(parsed.changedTime);
+    if (BigInt.asIntN(64, time) !== time) return refuse('changedTime is outside the signed 64-bit range.');
     const { device, created } = await domain.registerDevice(connectionId, parsed.lFDI);
     response.setHeader('Location', deviceHref(device));
     response.status(created ? 201 : 200).end();
@@ -91,31 +107,72 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
   router.get('/r/:programToken/controls', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const program = await requireProgramToken(domain, connectionId, request.params.programToken);
-    const controls = await domain.controls(connectionId, program.id);
-    sendXml(response, listDocument(request, 'DERControlList', controls.map((control) => controlXml(control, program)), 30));
+    const controls = await domain.publishedControls(connectionId, program);
+    const items = controls.map(control => serializeDERControl(controlValue(control, program), { listItem: true }));
+    sendXml(response, listDocument(request, 'DERControlList', items, 30));
+  }));
+
+  router.get('/r/:programToken/controls/:controlToken', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const controls = await domain.publishedControls(connectionId, program);
+    const control = controls.find(item => opaqueToken('control', connectionId, item.id) === request.params.controlToken);
+    if (!control) throw httpError(404, 'DERControl not found');
+    sendXml(response, serializeDERControl(controlValue(control, program)));
+  }));
+
+  router.get('/r/:programToken/default', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const control = program.defaultControl;
+    if (!control) throw httpError(404, 'DefaultDERControl not found');
+    sendXml(response, serializeDefaultDERControl({
+      href: defaultHref(program), mRID: control.mRID, DERControlBase: controlBase(control, program),
+    }));
+  }));
+
+  router.get('/r/:programToken/curves/:curveToken', route(async (request, response) => {
+    const connectionId = await requireConnection(domain, resolveConnection, request);
+    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const token = request.params.curveToken;
+    const curve = program.defaultControl?.curve?.token === token
+      ? program.defaultControl.curve
+      : (await domain.publishedControls(connectionId, program)).find(control => control.curve?.token === token)?.curve;
+    if (!curve) throw httpError(404, 'DERCurve not found');
+    sendXml(response, serializeDERCurve({ ...curve, href: curveHref(program, token) }));
   }));
 
   router.post('/r/:programToken/responses', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
-    const program = await requireProgramToken(domain, connectionId, request.params.programToken);
+    const token = request.params.programToken;
     const body = bodyText(request);
     const parsed = parseXml('DERControlResponse', () => parseDERControlResponse(body));
-    const [device, control] = await Promise.all([
+    const [device, program, control] = await Promise.all([
       domain.device(connectionId, parsed.endDeviceLFDI),
+      programByToken(domain, connectionId, token),
       domain.persistence().get<ControlRecord>(connectionId, 'control', parsed.subject),
     ]);
-    if (!device || !control || control.programId !== program.id) throw httpError(422, 'response does not match this connection, device, and program');
+    const liveControl = program && control && belongsToProgram(control, program) ? control : undefined;
+    const retained = liveControl ? undefined : await domain.retainedResponseTarget(connectionId, token, parsed.subject);
+    if (!retained && !program) throw httpError(404, 'DERProgram not found');
+    if (!device || (!liveControl && !retained)) {
+      throw httpError(422, 'response does not match this connection, device, and program');
+    }
+    const legacy = program ? isLegacyProgram(program) : retained?.legacy;
+    const key = `${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`;
     const stored = await domain.recordExchange({
       connectionId,
       recordType: 'response',
-      id: opaqueToken('response', connectionId, `${parsed.subject}\0${parsed.endDeviceLFDI}\0${parsed.status}`),
+      id: opaqueToken('response', connectionId, legacy ? key : `${token}\0${key}`),
       category: `status-${parsed.status}`,
       deviceLfdi: parsed.endDeviceLFDI,
       subject: parsed.subject,
       xml: body,
     });
-    if (parsed.status >= 3) await domain.completeControl(connectionId, parsed.subject, control.currentStatus);
-    response.setHeader('Location', `/sep2/r/${program.token}/responses/${stored.id}`);
+    if (liveControl?.opModFixedW !== undefined && parsed.status >= 3 && parsed.status !== 11) {
+      await domain.completeControl(connectionId, liveControl);
+    }
+    response.setHeader('Location', `/sep2/r/${token}/responses/${stored.id}`);
     response.status(201).end();
   }));
 
@@ -230,41 +287,51 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
 }
 
 function endDeviceXml(device: DeviceRecord, includeRoot = true): string {
-  const inner = `<lFDI>${escapeXml(device.lFDI)}</lFDI>`
-    + `<FunctionSetAssignmentsListLink href="/sep2/r/${device.token}/assignments"/>`
-    + `<DERListLink href="/sep2/r/${device.token}/ders"/>`;
+  const inner = `<DERListLink href="/sep2/r/${device.token}/ders" all="1"/>`
+    + `<lFDI>${escapeXml(device.lFDI)}</lFDI><sFDI>${sfdiFromLfdi(device.lFDI)}</sFDI>`
+    + `<changedTime>${device.updatedAt}</changedTime>`
+    + `<FunctionSetAssignmentsListLink href="/sep2/r/${device.token}/assignments" all="${device.assignedProgramIds.length ? 1 : 0}"/>`;
   return includeRoot ? `<EndDevice href="${deviceHref(device)}">${inner}</EndDevice>` : inner;
+}
+
+function defaultHref(program: ProgramRecord): string {
+  return `/sep2/r/${program.token}/default`;
+}
+
+function curveHref(program: ProgramRecord, token: string): string {
+  return `/sep2/r/${program.token}/curves/${token}`;
 }
 
 function programXml(program: ProgramRecord): string {
   return `<DERProgram href="/sep2/r/${program.token}/program"><mRID>${escapeXml(program.mRID)}</mRID>`
-    + `<primacy>${program.primacy}</primacy><DERControlListLink href="/sep2/r/${program.token}/controls"/></DERProgram>`;
+    + (program.defaultControl ? `<DefaultDERControlLink href="${defaultHref(program)}"/>` : '')
+    + `<DERControlListLink href="/sep2/r/${program.token}/controls"/><primacy>${program.primacy}</primacy></DERProgram>`;
 }
 
-function controlXml(control: ControlRecord, program: ProgramRecord): string {
-  const base = [
-    control.opModConnect !== undefined ? `<opModConnect>${control.opModConnect}</opModConnect>` : '',
-    control.opModMaxLimW !== undefined ? `<opModMaxLimW>${control.opModMaxLimW}</opModMaxLimW>` : '',
-    control.opModFixedW !== undefined ? `<opModFixedW>${control.opModFixedW}</opModFixedW>` : '',
-  ].join('');
-  const value: DERControl = {
+function controlBase(setting: StoredSetting, program: ProgramRecord): DERControlBase {
+  if (setting.curve) {
+    const href = curveHref(program, setting.curve.token);
+    return setting.curve.curveType === 11 ? { opModVoltVar: href } : { opModVoltWatt: href };
+  }
+  return { opModFixedPFInjectW: setting.opModFixedPFInjectW };
+}
+
+function controlValue(control: ControlRecord, program: ProgramRecord): DERControl {
+  return {
+    href: `/sep2/r/${program.token}/controls/${opaqueToken('control', control.connectionId, control.id)}`,
     replyTo: `/sep2/r/${program.token}/responses`,
     responseRequired: control.responseRequired,
     mRID: control.mRID,
     creationTime: control.creationTime,
-    EventStatus: { currentStatus: control.currentStatus },
+    EventStatus: { currentStatus: control.currentStatus, dateTime: control.updatedAt, potentiallySuperseded: false },
     interval: { start: control.start, duration: control.duration },
     DERControlBase: {
-      ...(control.opModConnect !== undefined ? { opModConnect: control.opModConnect } : {}),
-      ...(control.opModMaxLimW !== undefined ? { opModMaxLimW: control.opModMaxLimW } : {}),
-      ...(control.opModFixedW !== undefined ? { opModFixedW: control.opModFixedW } : {}),
+      ...controlBase(control, program),
+      opModConnect: control.opModConnect,
+      opModMaxLimW: control.opModMaxLimW,
+      opModFixedW: control.opModFixedW,
     },
   };
-  return `<DERControl replyTo="${value.replyTo}" responseRequired="${escapeXml(value.responseRequired)}">`
-    + `<mRID>${escapeXml(value.mRID)}</mRID><creationTime>${value.creationTime}</creationTime>`
-    + `<EventStatus><currentStatus>${value.EventStatus.currentStatus}</currentStatus></EventStatus>`
-    + `<interval><start>${value.interval.start}</start><duration>${value.interval.duration}</duration></interval>`
-    + `<DERControlBase>${base}</DERControlBase></DERControl>`;
 }
 
 function usagePointXml(device: DeviceRecord, lane: 'standard' | 'extensions'): string {
@@ -309,7 +376,12 @@ function listDocument(request: Request, root: string, allItems: string[], pollRa
   const next = nextStart < allItems.length
     ? `<Link rel="next" href="${escapeXml(`${request.baseUrl}${request.path}?s=${nextStart}&l=${limit}`)}"/>`
     : '';
-  return document(root, [items.join(''), `<pollRate>${pollRate}</pollRate>`, next], ` all="${allItems.length}" results="${items.length}"`);
+  const counts = ` all="${allItems.length}" results="${items.length}"`;
+  if (root === 'DERControlList') return document(root, [items.join(''), next], counts);
+  if (root === 'DERProgramList' || root === 'EndDeviceList') {
+    return document(root, [items.join(''), next], counts + ` pollRate="${pollRate}"`);
+  }
+  return document(root, [items.join(''), `<pollRate>${pollRate}</pollRate>`, next], counts);
 }
 
 function pagination(request: Request): { start: number; limit: number } {
@@ -356,8 +428,12 @@ async function requireMirrorToken(domain: PartnerDomain, connectionId: string, t
   return mirror;
 }
 
+async function programByToken(domain: PartnerDomain, connectionId: string, token: string): Promise<ProgramRecord | undefined> {
+  return (await domain.programs(connectionId)).find(candidate => candidate.token === token);
+}
+
 async function requireProgramToken(domain: PartnerDomain, connectionId: string, token: string): Promise<ProgramRecord> {
-  const program = (await domain.programs(connectionId)).find((candidate) => candidate.token === token);
+  const program = await programByToken(domain, connectionId, token);
   if (!program) throw httpError(404, 'DERProgram not found');
   return program;
 }

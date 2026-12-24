@@ -9,6 +9,8 @@ import {
 import type {
   ConnectionIdentityRecord,
   ConnectionRecord,
+  ControlRecord,
+  ProgramRecord,
   PartnerPersistence,
   PartnerRecord,
   PutOptions,
@@ -49,6 +51,7 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
     do {
       const result = await this.#client.send(new QueryCommand({
         TableName: this.#tableName,
+        ConsistentRead: recordType === 'control' || recordType === 'program' || recordType === 'assignment',
         KeyConditionExpression: 'PK = :pk AND begins_with(SK, :prefix)',
         ExpressionAttributeValues: { ':pk': partitionKey(connectionId), ':prefix': `${recordType}#` },
         ...(ExclusiveStartKey ? { ExclusiveStartKey } : {}),
@@ -61,23 +64,109 @@ export class DynamoPartnerPersistence implements PartnerPersistence {
 
   async put(record: PartnerRecord, options: PutOptions = {}): Promise<boolean> {
     try {
-      await this.#client.send(new PutCommand({
+      const put = {
         TableName: this.#tableName,
         Item: item(record),
-        ...(options.ifAbsent ? { ConditionExpression: 'attribute_not_exists(PK)' } : {}),
-      }));
+        ...(options.ifAbsent && (record.recordType === 'response' ? {
+          ConditionExpression: 'attribute_not_exists(PK) OR expiresAt <= :now',
+          ExpressionAttributeValues: { ':now': this.#now() },
+        } : { ConditionExpression: 'attribute_not_exists(PK)' })),
+        ...(options.ifMatches ? {
+          ConditionExpression: '#record = :expected',
+          ExpressionAttributeNames: { '#record': 'record' },
+          ExpressionAttributeValues: { ':expected': options.ifMatches },
+        } : {}),
+      };
+      if (options.ifProgram) {
+        const condition = {
+          TableName: this.#tableName,
+          Key: { PK: partitionKey(record.connectionId), SK: sortKey('program', options.ifProgram.id) },
+          ConditionExpression: '#record.#token = :token',
+          ExpressionAttributeNames: { '#record': 'record', '#token': 'token' },
+          ExpressionAttributeValues: { ':token': options.ifProgram.token },
+        };
+        await this.#client.send(new TransactWriteCommand({
+          TransactItems: [
+            record.recordType === 'control' ? { Update: {
+              ...condition,
+              UpdateExpression: 'SET #record.controlRevision = if_not_exists(#record.controlRevision, :zero) + :one',
+              ExpressionAttributeValues: { ...condition.ExpressionAttributeValues, ':zero': 0, ':one': 1 },
+            } } : { ConditionCheck: condition },
+            { Put: put },
+          ],
+        }));
+      } else {
+        await this.#client.send(new PutCommand(put));
+      }
       return true;
     } catch (error) {
-      if (options.ifAbsent && isConditionalFailure(error)) return false;
+      if (options.ifProgram && isTransactionConditionalFailure(error)) return false;
+      if ((options.ifAbsent || options.ifMatches) && isConditionalFailure(error)) return false;
       throw error;
     }
   }
 
-  async delete(connectionId: string, recordType: RecordType, id: string): Promise<void> {
-    await this.#client.send(new DeleteCommand({
-      TableName: this.#tableName,
-      Key: { PK: partitionKey(connectionId), SK: sortKey(recordType, id) },
-    }));
+  async delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean> {
+    try {
+      await this.#client.send(new DeleteCommand({
+        TableName: this.#tableName,
+        Key: { PK: partitionKey(connectionId), SK: sortKey(recordType, id) },
+        ...(ifTargetLfdi !== undefined ? {
+          ConditionExpression: '#record.targetLfdi = :target',
+          ExpressionAttributeNames: { '#record': 'record' },
+          ExpressionAttributeValues: { ':target': ifTargetLfdi },
+        } : {}),
+      }));
+      return true;
+    } catch (error) {
+      if (ifTargetLfdi !== undefined && isConditionalFailure(error)) return false;
+      throw error;
+    }
+  }
+
+  async deleteUnassignedProgram(program: ProgramRecord): Promise<boolean> {
+    const PK = partitionKey(program.connectionId);
+    try {
+      await this.#client.send(new TransactWriteCommand({
+        TransactItems: [
+          { ConditionCheck: {
+            TableName: this.#tableName,
+            Key: { PK, SK: sortKey('assignment', program.id) },
+            ConditionExpression: 'attribute_not_exists(PK)',
+          } },
+          { Delete: {
+            TableName: this.#tableName,
+            Key: { PK, SK: sortKey('program', program.id) },
+            ConditionExpression: '#record = :expected',
+            ExpressionAttributeNames: { '#record': 'record' },
+            ExpressionAttributeValues: { ':expected': program },
+          } },
+        ],
+      }));
+      return true;
+    } catch (error) {
+      if (isTransactionConditionalFailure(error)) return false;
+      throw error;
+    }
+  }
+
+  async deleteProgramControl(control: ControlRecord): Promise<void> {
+    try {
+      await this.#client.send(new DeleteCommand({
+        TableName: this.#tableName,
+        Key: { PK: partitionKey(control.connectionId), SK: sortKey('control', control.id) },
+        ConditionExpression: control.programToken === undefined
+          ? '#record.programId = :id AND attribute_not_exists(#record.programToken)'
+          : '#record.programId = :id AND #record.programToken = :token',
+        ExpressionAttributeNames: { '#record': 'record' },
+        ExpressionAttributeValues: {
+          ':id': control.programId,
+          ...(control.programToken === undefined ? {} : { ':token': control.programToken }),
+        },
+      }));
+    } catch (error) {
+      if (!isConditionalFailure(error)) throw error;
+    }
   }
 
   async createConnectionWithIdentity(

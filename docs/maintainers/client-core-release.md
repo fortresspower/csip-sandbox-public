@@ -107,3 +107,11 @@ publication (`registerReadingTypes: true` on `TelemetryPublisher.discover`), def
 IEEE 2030.5 `DERStatus` field set with opt-in `statusEncoding: 'standard'` on
 `TelemetryProfile`, and per-part measurement timestamps (`TelemetrySample.timestamps`).
 Default behavior and legacy wire documents remain unchanged.
+
+## 0.7.1 release note
+
+Client-core now sends complete EndDevice registrations and exposes assigned defaults and
+linked curves. See [Registration and grid settings](../../README.md#registration-and-grid-settings)
+for client responsibilities. HTTP errors can expose `responseContentType`, and HTTP 408
+timeouts now retain the status and response body. Treat response bodies as untrusted data
+and keep them out of diagnostics.

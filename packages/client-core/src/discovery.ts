@@ -181,11 +181,14 @@ export class AssignmentDiscovery {
               throw new CsipDiscoveryError(`DERProgram ${program.mRID} has no DERControlListLink`);
             }
             this.#resources.canonicalHref(program.DERControlListLink);
+            if (program.DefaultDERControlLink) this.#resources.canonicalHref(program.DefaultDERControlLink);
             programs.push({
+              ...(program.DefaultDERControlLink ? { defaultControlHref: program.DefaultDERControlLink } : {}),
               mRID: program.mRID,
               ...(program.href ? { href: program.href } : {}),
               primacy: program.primacy,
               controlListHref: program.DERControlListLink,
+              ...(program.listPollRate !== undefined ? { listPollRate: program.listPollRate } : {}),
               functionSetAssignmentMrid: assignment.mRID,
               ...(assignment.href ? { functionSetAssignmentHref: assignment.href } : {}),
             });

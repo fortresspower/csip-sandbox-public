@@ -1,4 +1,4 @@
-import type { MirrorMeterReadingDefinition, Reading } from '@fortress-csip/protocol';
+import type { DERControlBase, DERCurve, MirrorMeterReadingDefinition, Reading } from '@fortress-csip/protocol';
 
 export type RecordType =
   | 'connection'
@@ -7,6 +7,7 @@ export type RecordType =
   | 'assignment'
   | 'program'
   | 'control'
+  | 'response-target'
   | 'response'
   | 'telemetry'
   | 'evidence'
@@ -45,15 +46,29 @@ export interface AssignmentRecord extends PersistedRecord {
   targetLfdi: string;
 }
 
+export interface StoredSetting {
+  opModFixedPFInjectW?: DERControlBase['opModFixedPFInjectW'];
+  curve?: DERCurve & { token: string };
+}
+
+export interface ResponseTargetRecord extends PersistedRecord {
+  recordType: 'response-target';
+  expiresAt: number;
+  legacy?: boolean;
+}
+
 export interface ProgramRecord extends PersistedRecord {
+  controlRevision?: number;
+  defaultControl?: StoredSetting & { mRID: string };
   recordType: 'program';
   mRID: string;
   token: string;
   primacy: number;
 }
 
-export interface ControlRecord extends PersistedRecord {
+export interface ControlRecord extends PersistedRecord, StoredSetting {
   recordType: 'control';
+  programToken?: string;
   programId: string;
   mRID: string;
   creationTime: number;
@@ -104,17 +119,22 @@ export type PartnerRecord =
   | AssignmentRecord
   | ProgramRecord
   | ControlRecord
+  | ResponseTargetRecord
   | ExchangeRecord;
 
 export interface PutOptions {
   ifAbsent?: boolean;
+  ifMatches?: ControlRecord | ProgramRecord;
+  ifProgram?: ProgramRecord;
 }
 
 export interface PartnerPersistence {
   get<T extends PartnerRecord>(connectionId: string, recordType: T['recordType'], id: string): Promise<T | undefined>;
   list<T extends PartnerRecord>(connectionId: string, recordType: T['recordType']): Promise<T[]>;
   put(record: PartnerRecord, options?: PutOptions): Promise<boolean>;
-  delete(connectionId: string, recordType: RecordType, id: string): Promise<void>;
+  delete(connectionId: string, recordType: RecordType, id: string, ifTargetLfdi?: string): Promise<boolean>;
+  deleteUnassignedProgram(program: ProgramRecord): Promise<boolean>;
+  deleteProgramControl(control: ControlRecord): Promise<void>;
   createConnectionWithIdentity(connection: ConnectionRecord, identity: ConnectionIdentityRecord): Promise<boolean>;
   authorizeConnectionIdentity(identity: ConnectionIdentityRecord): Promise<boolean>;
   revokeConnectionIdentity(connectionId: string, aggregatorLfdi: string): Promise<void>;

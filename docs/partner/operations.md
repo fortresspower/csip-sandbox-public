@@ -65,6 +65,11 @@ A response you owe stays owed. Keep accepting a `DERControlResponse` at the adve
 `replyTo` link after a control's interval has passed, so a recovering client can settle what
 it still owes.
 
+The example server accepts grid event responses for the configured history window after
+the interval ends. Removing a program starts a new history window for its retained response
+destinations. Keep the responding EndDevice registered during retries. If program removal
+was interrupted, see `npm run server:admin -- --help` for the safe recovery command.
+
 ## Capacity
 
 Conformance is a correctness gate, not a capacity one. Measure against your deployed origin,

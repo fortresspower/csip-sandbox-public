@@ -93,6 +93,7 @@ export class CsipAuthorizationError extends CsipError {
     readonly href: string,
     readonly status: number,
     readonly responseBody: string,
+    readonly responseContentType?: string,
   ) {
     super(`${method} ${href} was not authorized (${status})`, 'authorization', false);
     this.name = 'CsipAuthorizationError';
@@ -100,7 +101,12 @@ export class CsipAuthorizationError extends CsipError {
 }
 
 export class CsipProtocolError extends CsipError {
-  constructor(message: string, readonly status?: number, readonly responseBody?: string) {
+  constructor(
+    message: string,
+    readonly status?: number,
+    readonly responseBody?: string,
+    readonly responseContentType?: string,
+  ) {
     super(message, 'protocol', false);
     this.name = 'CsipProtocolError';
   }
@@ -111,6 +117,9 @@ export class CsipTimeoutError extends CsipError {
     readonly method: string,
     readonly href: string,
     readonly timeoutMs: number,
+    readonly status?: number,
+    readonly responseBody?: string,
+    readonly responseContentType?: string,
   ) {
     super(`${method} ${href} timed out after ${timeoutMs}ms`, 'timeout', true);
     this.name = 'CsipTimeoutError';
@@ -142,6 +151,7 @@ export class CsipRetryableServerError extends CsipError {
     readonly status: number,
     readonly responseBody: string,
     cause?: unknown,
+    readonly responseContentType?: string,
   ) {
     super(
       status > 0

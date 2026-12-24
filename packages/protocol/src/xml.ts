@@ -2,6 +2,9 @@ import { XMLBuilder, XMLParser, XMLValidator } from 'fast-xml-parser';
 import type {
   DERCapability,
   DERControl,
+  DERControlBase,
+  DERCurve,
+  DefaultDERControl,
   DERControlResponse,
   DER,
   DERProgram,
@@ -358,8 +361,32 @@ export function parseEndDevice(xml: string, options: XmlParseOptions = {}): EndD
   return parseEndDeviceRecord(parseRoot(xml, 'EndDevice', options));
 }
 
+/** Read the POST fields separately so discovery still accepts older EndDevice records. */
+export function parseEndDeviceRegistration(xml: string, options: XmlParseOptions = {}) {
+  const root = parseRoot(xml, 'EndDevice', options);
+  return {
+    ...parseEndDeviceRecord(root),
+    sFDI: optionalString(root, 'sFDI'),
+    changedTime: optionalString(root, 'changedTime'),
+  };
+}
+
+/** IEEE 2030.5-2018 §6.3.3. Nine hex digits and the checked result both fit exactly in a Number. */
+export function sfdiFromLfdi(lFDI: string): number {
+  if (!/^[0-9a-f]{40}$/i.test(lFDI)) throw new Error('lFDI must be 40 hexadecimal characters');
+  const prefix = Number.parseInt(lFDI.slice(0, 9), 16);
+  let sum = 0;
+  for (const digit of String(prefix)) sum += Number(digit);
+  return prefix * 10 + (10 - sum % 10) % 10;
+}
+
 export function serializeEndDevice(device: Pick<EndDevice, 'lFDI'>): string {
-  return xmlDocument('EndDevice', { lFDI: device.lFDI });
+  // AbstractDevice fields precede EndDevice fields. The server manages optional enabled.
+  return xmlDocument('EndDevice', {
+    lFDI: device.lFDI,
+    sFDI: sfdiFromLfdi(device.lFDI),
+    changedTime: Math.floor(Date.now() / 1_000),
+  });
 }
 
 export function parseFunctionSetAssignmentsList(
@@ -387,14 +414,108 @@ export function parseDERProgramList(
   const items = listItems(root, 'DERProgram').map((program) => {
     const href = resourceHref(program);
     const derControlListLink = linkHref(program, 'DERControlListLink');
+    const defaultLink = linkHref(program, 'DefaultDERControlLink');
     return {
       ...(href !== undefined ? { href } : {}),
       mRID: requiredString(program, 'mRID'),
       primacy: requiredNumber(program, 'primacy'),
+      ...(defaultLink !== undefined ? { DefaultDERControlLink: defaultLink } : {}),
       ...(derControlListLink !== undefined ? { DERControlListLink: derControlListLink } : {}),
     };
   });
   return { ...listMetadata(root, items.length), items };
+}
+
+function parseControlBase(control: RawRecord): DERControlBase {
+  const raw = singleton(control.DERControlBase, 'DERControlBase', true);
+  const base = raw === '' ? {} : asRecord(raw, 'DERControlBase');
+  const opModConnect = optionalBoolean(base, 'opModConnect');
+  const opModMaxLimW = optionalNumber(base, 'opModMaxLimW');
+  const opModFixedW = optionalNumber(base, 'opModFixedW');
+  const opModVoltVar = linkHref(base, 'opModVoltVar');
+  const opModVoltWatt = linkHref(base, 'opModVoltWatt');
+  const result: DERControlBase = {
+    ...(opModConnect !== undefined ? { opModConnect } : {}),
+    ...(opModMaxLimW !== undefined ? { opModMaxLimW } : {}),
+    ...(opModFixedW !== undefined ? { opModFixedW } : {}),
+    ...(opModVoltVar !== undefined ? { opModVoltVar } : {}),
+    ...(opModVoltWatt !== undefined ? { opModVoltWatt } : {}),
+  };
+  if (base.opModFixedPFInjectW !== undefined) {
+    const pf = asRecord(singleton(base.opModFixedPFInjectW, 'opModFixedPFInjectW'), 'opModFixedPFInjectW');
+    const excitation = optionalBoolean(pf, 'excitation');
+    if (excitation === undefined) throw new Error('excitation is required');
+    result.opModFixedPFInjectW = {
+      displacement: requiredNumber(pf, 'displacement'), excitation, multiplier: requiredNumber(pf, 'multiplier'),
+    };
+  }
+  return result;
+}
+
+function controlBaseInner(base: DERControlBase): RawRecord {
+  const pf = base.opModFixedPFInjectW;
+  return {
+    opModConnect: base.opModConnect,
+    opModFixedPFInjectW: pf && { displacement: pf.displacement, excitation: pf.excitation, multiplier: pf.multiplier },
+    opModFixedW: base.opModFixedW,
+    opModMaxLimW: base.opModMaxLimW,
+    opModVoltVar: base.opModVoltVar && { '@_href': base.opModVoltVar },
+    opModVoltWatt: base.opModVoltWatt && { '@_href': base.opModVoltWatt },
+  };
+}
+
+export function serializeDERControl(control: DERControl, options: { listItem?: boolean } = {}): string {
+  const value = {
+    '@_href': control.href, '@_replyTo': control.replyTo, '@_responseRequired': control.responseRequired,
+    mRID: control.mRID,
+    creationTime: control.creationTime,
+    EventStatus: {
+      currentStatus: control.EventStatus.currentStatus,
+      dateTime: control.EventStatus.dateTime,
+      potentiallySuperseded: control.EventStatus.potentiallySuperseded,
+      potentiallySupersededTime: control.EventStatus.potentiallySupersededTime,
+    },
+    interval: { duration: control.interval.duration, start: control.interval.start },
+    DERControlBase: controlBaseInner(control.DERControlBase),
+  };
+  return options.listItem ? builder.build({ DERControl: value }) : xmlDocument('DERControl', value);
+}
+
+export function serializeDefaultDERControl(control: DefaultDERControl): string {
+  return xmlDocument('DefaultDERControl', {
+    '@_href': control.href, mRID: control.mRID, DERControlBase: controlBaseInner(control.DERControlBase),
+  });
+}
+
+export function parseDefaultDERControl(xml: string, options: XmlParseOptions = {}): DefaultDERControl {
+  const root = parseRoot(xml, 'DefaultDERControl', options);
+  return { href: resourceHref(root), mRID: requiredString(root, 'mRID'), DERControlBase: parseControlBase(root) };
+}
+
+export function serializeDERCurve(curve: DERCurve): string {
+  return xmlDocument('DERCurve', {
+    '@_href': curve.href, mRID: curve.mRID,
+    autonomousVRefEnable: curve.autonomousVRefEnable, autonomousVRefTimeConstant: curve.autonomousVRefTimeConstant,
+    creationTime: curve.creationTime,
+    CurveData: curve.CurveData.map(({ xvalue, yvalue }) => ({ xvalue, yvalue })),
+    curveType: curve.curveType, openLoopTms: curve.openLoopTms,
+    xMultiplier: curve.xMultiplier, yMultiplier: curve.yMultiplier, yRefType: curve.yRefType,
+  });
+}
+
+export function parseDERCurve(xml: string, options: XmlParseOptions = {}): DERCurve {
+  const root = parseRoot(xml, 'DERCurve', options);
+  const points = listItems(root, 'CurveData');
+  if (points.length < 1 || points.length > 10) throw new Error('DERCurve requires 1..10 CurveData points');
+  return {
+    href: resourceHref(root), mRID: requiredString(root, 'mRID'), creationTime: requiredNumber(root, 'creationTime'),
+    autonomousVRefEnable: optionalBoolean(root, 'autonomousVRefEnable'),
+    autonomousVRefTimeConstant: optionalNumber(root, 'autonomousVRefTimeConstant'),
+    openLoopTms: optionalNumber(root, 'openLoopTms'),
+    CurveData: points.map(point => ({ xvalue: requiredNumber(point, 'xvalue'), yvalue: requiredNumber(point, 'yvalue') })),
+    curveType: requiredNumber(root, 'curveType'), xMultiplier: requiredNumber(root, 'xMultiplier'),
+    yMultiplier: requiredNumber(root, 'yMultiplier'), yRefType: requiredNumber(root, 'yRefType'),
+  };
 }
 
 export function parseDERControlList(
@@ -407,13 +528,6 @@ export function parseDERControlList(
     const creationTime = requiredNumber(control, 'creationTime');
     const eventStatus = asRecord(singleton(control.EventStatus, 'EventStatus', true), 'EventStatus');
     const interval = asRecord(singleton(control.interval, 'interval', true), 'interval');
-    const rawControlBase = singleton(control.DERControlBase, 'DERControlBase', true);
-    const controlBase = rawControlBase === ''
-      ? {}
-      : asRecord(rawControlBase, 'DERControlBase');
-    const opModConnect = optionalBoolean(controlBase, 'opModConnect');
-    const opModMaxLimW = optionalNumber(controlBase, 'opModMaxLimW');
-    const opModFixedW = optionalNumber(controlBase, 'opModFixedW');
     const href = resourceHref(control);
     const replyTo = resourceAttribute(control, 'replyTo');
     const rawResponseRequired = resourceAttribute(control, 'responseRequired') ?? '00';
@@ -440,11 +554,7 @@ export function parseDERControlList(
         start: requiredNumber(interval, 'start'),
         duration: requiredNumber(interval, 'duration'),
       },
-      DERControlBase: {
-        ...(opModConnect !== undefined ? { opModConnect } : {}),
-        ...(opModMaxLimW !== undefined ? { opModMaxLimW } : {}),
-        ...(opModFixedW !== undefined ? { opModFixedW } : {}),
-      },
+      DERControlBase: parseControlBase(control),
     };
   });
   return { ...listMetadata(root, items.length), items };

@@ -1,5 +1,7 @@
 import {
   parseDERProgramList,
+  parseDefaultDERControl,
+  parseDERCurve,
   parseDERControlList,
   parseDERList,
   parseDeviceCapability,
@@ -22,6 +24,8 @@ import type {
   CsipDer,
   CsipDerCapability,
   CsipDerControl,
+  CsipDefaultDerControl,
+  CsipDerCurve,
   CsipDerControlResponse,
   CsipDerProgram,
   CsipDerStatus,
@@ -182,11 +186,24 @@ export class ResourceClient {
   }
 
   async derPrograms(href: string): Promise<CsipDerProgram[]> {
-    return (await this.#walkList(href, parseDERProgramList, 'DERProgramList')).items;
+    const { items, pollRate } = await this.#walkList(href, parseDERProgramList, 'DERProgramList');
+    return pollRate === undefined ? items : items.map(program => ({ ...program, listPollRate: pollRate }));
   }
 
   async derControls(href: string): Promise<DiscoveredList<CsipDerControl>> {
     return this.#walkList(href, parseDERControlList, 'DERControlList');
+  }
+
+  async defaultDerControl(href: string): Promise<CsipDefaultDerControl> {
+    const control = await this.#read(href, parseDefaultDERControl);
+    const { opModVoltVar, opModVoltWatt } = control.DERControlBase;
+    if (opModVoltVar) this.canonicalHref(opModVoltVar);
+    if (opModVoltWatt) this.canonicalHref(opModVoltWatt);
+    return control;
+  }
+
+  async derCurve(href: string): Promise<CsipDerCurve> {
+    return this.#read(href, parseDERCurve);
   }
 
   async mirrorUsagePoints(href: string): Promise<CsipMirrorUsagePoint[]> {

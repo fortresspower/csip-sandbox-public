@@ -51,6 +51,7 @@ interface ProgramRoute {
   mRID: string;
   primacy: number;
   controlListHref: string;
+  listPollRate?: number;
   assignedLFDIs: string[];
 }
 
@@ -96,6 +97,7 @@ function routes(snapshot: AssignmentSnapshot): ProgramRoute[] {
         mRID: program.mRID,
         primacy: program.primacy,
         controlListHref: program.controlListHref,
+        listPollRate: program.listPollRate,
         assignedLFDIs: [],
       };
       if (!route.assignedLFDIs.includes(device.lFDI)) route.assignedLFDIs.push(device.lFDI);
@@ -132,10 +134,15 @@ export class ControlPoller {
     const currentAssignments = new Map<string, string[]>();
     for (const route of routes(snapshot)) {
       const list = await this.#resources.derControls(route.controlListHref);
-      if (list.pollRate !== undefined) pollRates.push({ controlListHref: route.controlListHref, seconds: list.pollRate });
+      // DERProgramList supplies the function set rate. Honor explicit rates on older control lists.
+      const seconds = list.pollRate ?? route.listPollRate;
+      if (seconds !== undefined) pollRates.push({ controlListHref: route.controlListHref, seconds });
       for (const control of list.items) {
         const eventId = deriveInternalEventId(this.#connectionId, control.mRID);
         currentAssignments.set(eventId, [...route.assignedLFDIs]);
+        const { opModVoltVar, opModVoltWatt } = control.DERControlBase;
+        if (opModVoltVar) this.#resources.canonicalHref(opModVoltVar);
+        if (opModVoltWatt) this.#resources.canonicalHref(opModVoltWatt);
         if (control.href) this.#resources.canonicalHref(control.href);
         if (control.replyTo) this.#resources.canonicalHref(control.replyTo);
         const responseFlags = Number.parseInt(control.responseRequired, 16);

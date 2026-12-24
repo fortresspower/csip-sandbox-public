@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { MirrorMeterReading, MirrorUsagePoint } from '@fortress-csip/protocol';
+import { checkedSetting, checkGridMrid, type EventSetting, type GridSetting } from './grid-settings.js';
 import type {
   AssignmentRecord,
   ConnectionIdentityRecord,
@@ -11,19 +12,23 @@ import type {
   MirrorRecord,
   PartnerPersistence,
   ProgramRecord,
+  ResponseTargetRecord,
   RetentionPolicy,
 } from './persistence/port.js';
 import { DEFAULT_RETENTION as DEFAULT_RETENTION_VALUE } from './persistence/port.js';
 
-export interface PublishControlInput {
+interface ControlIdentity {
   connectionId: string;
   programId: string;
   mRID: string;
+}
+
+export type PublishDefaultInput = ControlIdentity & GridSetting;
+export type PublishControlInput = ControlIdentity & EventSetting & {
   start: number;
   duration: number;
   responseRequired?: string;
-  opModFixedW: number;
-}
+};
 
 export type RecordExchangeInput = Omit<ExchangeRecord, 'id' | 'createdAt' | 'updatedAt' | 'expiresAt'> & {
   id?: string;
@@ -114,13 +119,13 @@ export class PartnerDomain {
       recordType: 'program',
       id: programId,
       mRID,
-      token: opaqueToken('program', connectionId, programId),
+      token: opaqueToken('program', connectionId, randomUUID()),
       primacy,
       createdAt: now,
       updatedAt: now,
     };
     if (!await this.#persistence.put(record, { ifAbsent: true })) {
-      return (await this.#persistence.get<ProgramRecord>(connectionId, 'program', programId))!;
+      return this.#requireProgram(connectionId, programId);
     }
     return record;
   }
@@ -173,7 +178,7 @@ export class PartnerDomain {
     const assignments = await this.#persistence.list<AssignmentRecord>(connectionId, 'assignment');
     await Promise.all(assignments
       .filter((assignment) => assignment.targetLfdi === lFDI)
-      .map((assignment) => this.#persistence.delete(connectionId, 'assignment', assignment.id)));
+      .map((assignment) => this.#persistence.delete(connectionId, 'assignment', assignment.id, lFDI)));
     const mirrors = await this.mirrors(connectionId);
     await Promise.all(mirrors
       .filter((mirror) => mirror.deviceLfdi === lFDI)
@@ -183,12 +188,12 @@ export class PartnerDomain {
   }
 
   async moveAssignment(connectionId: string, programId: string, targetLfdi: string): Promise<void> {
-    await this.#requireProgram(connectionId, programId);
+    const program = await this.#requireProgram(connectionId, programId);
     if (!await this.#persistence.get<DeviceRecord>(connectionId, 'device', targetLfdi)) {
       throw new Error('assignment target is not a registered EndDevice');
     }
     const now = this.#now();
-    await this.#persistence.put({
+    if (!await this.#persistence.put({
       connectionId,
       recordType: 'assignment',
       id: programId,
@@ -196,67 +201,173 @@ export class PartnerDomain {
       targetLfdi,
       createdAt: now,
       updatedAt: now,
-    });
+    }, { ifProgram: program })) throw new Error('program changed during assignment');
+  }
+
+  async removeAssignment(connectionId: string, programId: string, targetLfdi: string): Promise<void> {
+    if (!await this.#persistence.delete(connectionId, 'assignment', programId, targetLfdi)) {
+      throw new Error('program is not assigned to this device');
+    }
+  }
+
+  async recoverProgramControls(connectionId: string, programId: string): Promise<void> {
+    const controls = await this.controls(connectionId);
+    const current = await this.#persistence.get<ProgramRecord>(connectionId, 'program', programId);
+    for (const control of controls) {
+      if (control.programId !== programId || (current && belongsToProgram(control, current))) continue;
+      await this.#persistence.deleteProgramControl(control);
+    }
+  }
+
+  async removeProgram(connectionId: string, programId: string): Promise<boolean> {
+    const program = await this.#requireProgram(connectionId, programId);
+    if (await this.#persistence.get(connectionId, 'assignment', programId)) {
+      throw new Error('remove the assignment before removing the program');
+    }
+    const controls = await this.controls(connectionId, program);
+    const now = this.#now();
+    for (const control of controls) {
+      if (control.responseRequired === '00') continue;
+      if (!await this.#persistence.put({
+        connectionId,
+        recordType: 'response-target',
+        id: responseTargetId(program.token, control.mRID),
+        ...(isLegacyProgram(program) ? { legacy: true } : {}),
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: now + this.#retention.historySeconds,
+      })) throw new Error('could not retain response destination');
+    }
+    if (!await this.#persistence.deleteUnassignedProgram(program)) {
+      throw new Error('program changed or has an assignment to remove first');
+    }
+    for (const control of controls) await this.#persistence.deleteProgramControl(control);
+    return true;
+  }
+
+  retainedResponseTarget(connectionId: string, token: string, subject: string): Promise<ResponseTargetRecord | undefined> {
+    return this.#persistence.get<ResponseTargetRecord>(connectionId, 'response-target', responseTargetId(token, subject));
+  }
+
+  async publishDefault(input: PublishDefaultInput): Promise<void> {
+    const { connectionId, programId, mRID, ...setting } = input;
+    checkGridMrid(mRID, 'default mRID');
+    const now = this.#now();
+    const defaultControl = { mRID, ...checkedSetting(setting, now, false) };
+    const program = await this.#requireProgram(connectionId, programId);
+    if (!await this.#persistence.put({ ...program, defaultControl, updatedAt: now }, { ifMatches: program })) {
+      throw new Error('program changed during default publication');
+    }
+  }
+
+  async withdrawDefault(connectionId: string, programId: string): Promise<void> {
+    const program = await this.#requireProgram(connectionId, programId);
+    const { defaultControl, ...rest } = program;
+    if (defaultControl && !await this.#persistence.put({ ...rest, updatedAt: this.#now() }, { ifMatches: program })) {
+      throw new Error('program changed during default withdrawal');
+    }
   }
 
   async publishControl(input: PublishControlInput): Promise<ControlRecord> {
-    await this.#requireProgram(input.connectionId, input.programId);
-    validateId(input.mRID, 'control mRID');
-    if (!Number.isSafeInteger(input.start) || input.start < 0) throw new Error('control start must be a non-negative safe integer');
-    if (!Number.isSafeInteger(input.duration) || input.duration < 1 || input.duration > 900) {
+    const { connectionId, programId, mRID, start, duration, responseRequired: requested, ...setting } = input;
+    const now = this.#now();
+    const mode = checkedSetting(setting, now, true);
+    const fixedW = 'opModFixedW' in setting;
+    if (fixedW) validateId(mRID, 'control mRID');
+    else checkGridMrid(mRID, 'control mRID');
+    const responseRequired = requested ?? (fixedW ? '03' : '07');
+    if (!Number.isSafeInteger(start) || start < 0) throw new Error('control start must be a non-negative safe integer');
+    if (!Number.isSafeInteger(duration) || duration < 1 || duration > 900) {
       throw new Error('control duration must be between 1 and 900 seconds');
     }
-    const extendedInput = input as PublishControlInput & { opModConnect?: unknown; opModMaxLimW?: unknown };
-    if (extendedInput.opModConnect !== undefined || extendedInput.opModMaxLimW !== undefined) {
-      throw new Error('initial interoperability profile supports only opModFixedW');
-    }
-    if (!Number.isFinite(input.opModFixedW) || Math.abs(input.opModFixedW) > 5_000) {
-      throw new Error('opModFixedW must be within -5000..5000 W');
-    }
-    const responseRequired = input.responseRequired ?? '03';
-    if (!/^[0-9a-fA-F]{2}$/.test(responseRequired) || (Number.parseInt(responseRequired, 16) & ~0x07) !== 0) {
+    if (typeof responseRequired !== 'string' || !/^0[0-7]$/.test(responseRequired)) {
       throw new Error('responseRequired must be a one-byte hexadecimal value using only supported bits 0..2');
     }
-    const existing = await this.#persistence.get<ControlRecord>(input.connectionId, 'control', input.mRID);
-    if (existing) throw new Error('control mRID is immutable and already exists');
-    const now = this.#now();
+    const program = await this.#requireProgram(connectionId, programId);
     const record: ControlRecord = {
-      connectionId: input.connectionId,
+      connectionId,
       recordType: 'control',
-      id: input.mRID,
-      programId: input.programId,
-      mRID: input.mRID,
+      id: mRID,
+      programId,
+      programToken: program.token,
+      mRID,
       creationTime: now,
-      start: input.start,
-      duration: input.duration,
-      currentStatus: 1,
-      responseRequired: responseRequired.toLowerCase(),
-      opModFixedW: input.opModFixedW,
+      start,
+      duration,
+      currentStatus: !fixedW && start > now ? 0 : 1,
+      responseRequired,
+      ...mode,
+      ...(fixedW ? {} : { expiresAt: start + duration + this.#retention.historySeconds }),
       createdAt: now,
       updatedAt: now,
     };
-    if (!await this.#persistence.put(record, { ifAbsent: true })) throw new Error('control mRID is immutable and already exists');
+    if (!await this.#persistence.put(record, { ifAbsent: true, ifProgram: program })) {
+      throw new Error('program changed or immutable control mRID already exists');
+    }
     return record;
   }
 
-  async controls(connectionId: string, programId?: string): Promise<ControlRecord[]> {
+  async controls(connectionId: string, owner?: string | ProgramRecord): Promise<ControlRecord[]> {
+    const program = typeof owner === 'string'
+      ? await this.#persistence.get<ProgramRecord>(connectionId, 'program', owner)
+      : owner;
+    if (owner && !program) return [];
     const controls = await this.#persistence.list<ControlRecord>(connectionId, 'control');
-    return programId ? controls.filter((control) => control.programId === programId) : controls;
+    return program ? controls.filter(control => belongsToProgram(control, program)) : controls;
   }
 
-  async completeControl(connectionId: string, mRID: string, status: number): Promise<ControlRecord> {
+  /** Grid events expire on the wire. Legacy fixed watts retain their original history-based visibility. */
+  async publishedControls(connectionId: string, program: string | ProgramRecord): Promise<ControlRecord[]> {
+    const now = this.#now();
+    return (await this.controls(connectionId, program))
+      .filter(control => control.opModFixedW !== undefined || now < control.start + control.duration)
+      .map(control => control.currentStatus === 0 && now >= control.start
+        ? { ...control, currentStatus: 1, updatedAt: control.start } : control);
+  }
+
+  async #ownedControl(connectionId: string, mRID: string): Promise<ControlRecord> {
     const control = await this.#persistence.get<ControlRecord>(connectionId, 'control', mRID);
     if (!control) throw new Error('control not found');
+    const program = await this.#requireProgram(connectionId, control.programId);
+    if (!belongsToProgram(control, program)) throw new Error('control not found in program');
+    return control;
+  }
+
+  async cancelControl(connectionId: string, programId: string, mRID: string): Promise<ControlRecord> {
+    const control = await this.#ownedControl(connectionId, mRID);
+    if (control.programId !== programId) throw new Error('control not found in program');
+    if (control.currentStatus === 2) return control;
+    if (control.completedAt !== undefined || this.#now() >= control.start + control.duration) {
+      throw new Error('cannot cancel a completed control');
+    }
+    return this.#complete(control, 2);
+  }
+
+  async completeControl(connectionId: string, subject: string | ControlRecord, status?: number): Promise<ControlRecord> {
+    const control = typeof subject === 'string' ? await this.#ownedControl(connectionId, subject) : subject;
+    if (control.connectionId !== connectionId) throw new Error('control not found');
+    if (control.completedAt !== undefined) return control;
+    return this.#complete(control, status ?? control.currentStatus);
+  }
+
+  async #complete(control: ControlRecord, status: number): Promise<ControlRecord> {
     const now = this.#now();
     const completed = {
       ...control,
       currentStatus: status,
       completedAt: now,
       updatedAt: now,
-      expiresAt: now + this.#retention.historySeconds,
+      expiresAt: control.opModFixedW === undefined
+        ? control.start + control.duration + this.#retention.historySeconds
+        : status === 2
+          ? Math.max(now + this.#retention.historySeconds, control.start + control.duration)
+          : now + this.#retention.historySeconds,
     };
-    await this.#persistence.put(completed);
-    return completed;
+    if (await this.#persistence.put(completed, { ifMatches: control })) return completed;
+    const current = await this.#persistence.get<ControlRecord>(control.connectionId, 'control', control.id);
+    if (!current || current.programToken !== control.programToken || current.completedAt === undefined) throw new Error('control changed during completion');
+    if (status === 2 && current.currentStatus !== 2) throw new Error('cannot cancel a completed control');
+    return current;
   }
 
   async recordExchange(input: RecordExchangeInput): Promise<ExchangeRecord> {
@@ -395,6 +506,19 @@ function identityRecord(connection: ConnectionRecord, aggregatorLfdi: string, no
     createdAt: now,
     updatedAt: now,
   };
+}
+
+function responseTargetId(token: string, subject: string): string {
+  return createHash('sha256').update(JSON.stringify([token, subject])).digest('hex');
+}
+
+export function isLegacyProgram(program: ProgramRecord): boolean {
+  return program.token === opaqueToken('program', program.connectionId, program.id);
+}
+
+export function belongsToProgram(control: ControlRecord, program: ProgramRecord): boolean {
+  return control.connectionId === program.connectionId && control.programId === program.id
+    && (control.programToken === undefined ? isLegacyProgram(program) : control.programToken === program.token);
 }
 
 export function opaqueToken(kind: string, connectionId: string, id: string): string {

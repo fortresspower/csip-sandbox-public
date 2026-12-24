@@ -278,6 +278,26 @@ The production-shaped example server is storage-neutral at its public compositio
 partner-chosen adapter. The repository includes memory and DynamoDB implementations; DynamoDB is
 one documented deployment composition, not a protocol or application requirement.
 
+### Registration and grid settings
+
+POST an `EndDevice` to the discovered list in the IEEE 2030.5 namespace. Send `lFDI`
+(40 lowercase hex digits), `sFDI` and `changedTime` (integer UTC epoch seconds) in that order.
+To compute `sFDI`, convert the first nine hex digits to decimal and append the digit that makes
+the sum of the decimal digits a multiple of ten. Client-core does this automatically.
+A complete repeat returns the same `Location`. Missing or mismatched fields fail before storage.
+
+Use `npm run server:admin -- --help` for the command syntax and example JSON. On an assigned
+program, `default publish` replaces the current default and `default withdraw` removes it.
+Use `control publish` with a new mRID and a duration of 1–900 seconds for a timed event.
+Choose one of `--volt-var`, `--volt-watt` or `--fixed-pf`. The existing `--fixed-w` mode remains
+available for events. Use `control cancel` with the same program and event mRID to cancel.
+
+Discovery exposes `defaultControlHref` when a default exists. Read it with
+`ResourceClient.defaultDerControl()` and follow voltage curve links with `ResourceClient.derCurve()`.
+Grid events appear on the control list until their interval ends, including cancelled events
+with status 2. The default remains available throughout. Applying the settings and restoring
+the default on cancellation or expiry are responsibilities of the consuming device.
+
 **Control modes that visibly move the synthetic telemetry** (a deliberate subset of the
 CSIP BASIC inverter-control matrix):
 
