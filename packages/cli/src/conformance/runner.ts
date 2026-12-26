@@ -7,13 +7,17 @@ import {
   type AssignmentSnapshot,
   type ControlIntent,
   type CsipTransport,
+  type SessionRunResult,
 } from '@fortress-csip/client-core';
 import { describeError } from '../errors.js';
 import type { Io } from '../io.js';
 import type { ReportBuilder } from '../report/report.js';
+import { describeFixedPower } from './drivers.js';
 import { SerializableSessionStore } from './session-store.js';
 import type {
   ConformanceSessionFile,
+  AssignmentMoveRequest,
+  AssignmentRequest,
   OperatorDriver,
   OperatorInstruction,
   SyntheticDevices,
@@ -32,7 +36,7 @@ import type {
 
 export const CAPABILITY_PATH = '/sep2/capability';
 
-/** Bounded rehearsal command. Small, brief, and charging — never a discharge into a live site. */
+/** Legacy export name. The wire value requests charging at 15% of maximum charge rate. */
 export const REHEARSAL_WATTS = -1_500;
 export const REHEARSAL_DURATION_SECONDS = 300;
 
@@ -187,6 +191,13 @@ async function runEnrollment(
 
 /* ------------------------------------------------------------------ discovery */
 
+function completeRead(snapshot: AssignmentSnapshot, expected: Set<string>, poll?: SessionRunResult): boolean {
+  return snapshot.valid && !snapshot.unknownLFDIs?.length && !snapshot.invalidLFDIs?.length
+    && snapshot.devices.length === expected.size
+    && snapshot.devices.every(device => expected.has(device.lFDI) && device.unresolved === undefined)
+    && !poll?.unresolvedLFDIs?.length && !poll?.rejectedControlMrids?.length;
+}
+
 async function runDiscoveryChecks(
   options: RunnerOptions,
   discovery: AssignmentDiscovery,
@@ -196,6 +207,7 @@ async function runDiscoveryChecks(
   let snapshot: AssignmentSnapshot;
   try {
     snapshot = await discovery.reconcile(CAPABILITY_PATH, eligible);
+    if (!completeRead(snapshot, eligible)) throw new Error('unexpected devices or incomplete assignment reads');
   } catch (error) {
     for (const id of ['discovery.opaque-paths', 'pagination.accepts-l500',
       'pagination.preserves-page-size']) {
@@ -236,6 +248,29 @@ async function runDiscoveryChecks(
 
 /* ------------------------------------------------------------------ assignment */
 
+async function observeAssignment(
+  options: RunnerOptions,
+  discovery: AssignmentDiscovery,
+  eligible: Set<string>,
+  instruction: AssignmentRequest | AssignmentMoveRequest,
+) {
+  const { alpha, beta } = options.devices;
+  const [target, other] = instruction.kind === 'assignment' ? [alpha, beta] : [beta, alpha];
+  let unreadable: string[] = [];
+  const snapshot = await awaitOperatorState(options, instruction, async () => {
+    const current = await discovery.reconcile(CAPABILITY_PATH, eligible);
+    const assigned = current.devices.find(device => device.lFDI === target.lfdi);
+    const unassigned = current.devices.find(device => device.lFDI === other.lfdi);
+    unreadable = [];
+    if (!assigned || assigned.unresolved !== undefined) unreadable.push(target.label);
+    if (!unassigned || unassigned.unresolved !== undefined) unreadable.push(other.label);
+    if (current.unknownLFDIs?.length || current.invalidLFDIs?.length) unreadable.push('the expected inventory');
+    return completeRead(current, eligible) && !unreadable.length && assigned?.programs.length === 1 && unassigned?.programs.length === 0
+      ? current : undefined;
+  });
+  return { snapshot, unreadable };
+}
+
 async function runAssignmentPhase(
   options: RunnerOptions,
   discovery: AssignmentDiscovery,
@@ -243,24 +278,19 @@ async function runAssignmentPhase(
 ): Promise<AssignmentSnapshot | undefined> {
   const { report, devices } = options;
 
-  const snapshot = await awaitOperatorState(
-    options,
-    {
-      kind: 'assignment',
-      targetLfdi: devices.alpha.lfdi,
-      otherLfdi: devices.beta.lfdi,
-      targetLabel: devices.alpha.label,
-    },
-    async () => {
-      const current = await discovery.reconcile(CAPABILITY_PATH, eligible);
-      const alpha = current.devices.find((device) => device.lFDI === devices.alpha.lfdi);
-      const beta = current.devices.find((device) => device.lFDI === devices.beta.lfdi);
-      const satisfied =
-        current.valid && (alpha?.programs.length ?? 0) === 1 && (beta?.programs.length ?? 0) === 0;
-      return satisfied ? current : undefined;
-    },
-  );
+  const { snapshot, unreadable } = await observeAssignment(options, discovery, eligible, {
+    kind: 'assignment',
+    targetLfdi: devices.alpha.lfdi,
+    otherLfdi: devices.beta.lfdi,
+    targetLabel: devices.alpha.label,
+  });
 
+  if (unreadable.length) {
+    report.fail('assignment.exactly-one-target', `Assignments for ${unreadable.join(' and ')} could not be read`,
+      'Check the device inventory, assignment links and program list access, then re-run.');
+    report.skip('assignment.empty-dispatches-none', 'requires readable assignments for both devices');
+    return undefined;
+  }
   if (snapshot === undefined) {
     report.add(
       'assignment.exactly-one-target',
@@ -325,6 +355,7 @@ async function runControlPhase(
     },
   });
 
+  let incomplete = false;
   const found = await awaitOperatorState(
     options,
     {
@@ -338,16 +369,24 @@ async function runControlPhase(
     },
     async () => {
       const snapshot = await discovery.reconcile(CAPABILITY_PATH, eligible);
-      await csipSession.runOnce(snapshot);
+      const poll = await csipSession.runOnce(snapshot);
+      incomplete = !completeRead(snapshot, eligible, poll);
+      if (incomplete) return undefined;
       return dispatched.find((intent) => intent.wireMrid === session.control?.mRID);
     },
   );
 
+  if (incomplete) {
+    report.fail('control.fixed-w-bounded', 'The control graph was incomplete or a control was rejected.',
+      'Check device visibility, list access and control identifiers.');
+    report.skip('control.mrid-idempotent', 'requires a successful control read');
+    return undefined;
+  }
   if (found === undefined) {
     report.add('control.fixed-w-bounded', 'manual', 'the rehearsal control was not delivered before the deadline', {
       action:
         `Publish a DERControl with mRID ${session.control.mRID}, opModFixedW ` +
-        `${session.control.opModFixedW} W, duration ${session.control.durationSeconds}s, ` +
+        `${describeFixedPower(session.control.opModFixedW)}, duration ${session.control.durationSeconds}s, ` +
         'responseRequired set, and a replyTo link — then re-run.',
     });
     report.skip('control.mrid-idempotent', 'requires one delivered control');
@@ -370,8 +409,11 @@ async function runControlPhase(
   // Re-polling must not produce a second delivery of the same mRID.
   const before = dispatched.length;
   const snapshot = await discovery.reconcile(CAPABILITY_PATH, eligible);
-  await csipSession.runOnce(snapshot);
-  if (dispatched.length === before) {
+  const repeat = await csipSession.runOnce(snapshot);
+  if (!completeRead(snapshot, eligible, repeat)) {
+    report.fail('control.mrid-idempotent', 'The repeated read was incomplete or a control was rejected.',
+      'Check device visibility, list access and control identifiers.');
+  } else if (dispatched.length === before) {
     report.pass('control.mrid-idempotent', 'repeated polling did not re-deliver the same mRID');
   } else {
     report.fail(
@@ -554,7 +596,8 @@ async function runRecoveryPhase(
       store: restarted,
     });
     const snapshot = await restartedDiscovery.reconcile(CAPABILITY_PATH, eligible);
-    await restartedSession.runOnce(snapshot);
+    const poll = await restartedSession.runOnce(snapshot);
+    if (!completeRead(snapshot, eligible, poll)) throw new Error('incomplete graph or rejected control after restart');
     const redelivered = dispatched.filter((entry) => entry.wireMrid === intent.wireMrid);
     if (redelivered.length === 0) {
       report.pass(
@@ -649,24 +692,18 @@ async function runAssignmentMovePhase(
 ): Promise<void> {
   const { report, devices } = options;
 
-  const moved = await awaitOperatorState(
-    options,
-    {
-      kind: 'assignment-move',
-      fromLfdi: devices.alpha.lfdi,
-      toLfdi: devices.beta.lfdi,
-      toLabel: devices.beta.label,
-    },
-    async () => {
-      const current = await discovery.reconcile(CAPABILITY_PATH, eligible);
-      const alpha = current.devices.find((device) => device.lFDI === devices.alpha.lfdi);
-      const beta = current.devices.find((device) => device.lFDI === devices.beta.lfdi);
-      const satisfied =
-        current.valid && (alpha?.programs.length ?? 0) === 0 && (beta?.programs.length ?? 0) === 1;
-      return satisfied ? current : undefined;
-    },
-  );
+  const { snapshot: moved, unreadable } = await observeAssignment(options, discovery, eligible, {
+    kind: 'assignment-move',
+    fromLfdi: devices.alpha.lfdi,
+    toLfdi: devices.beta.lfdi,
+    toLabel: devices.beta.label,
+  });
 
+  if (unreadable.length) {
+    report.fail('assignment.move-retargets', `Assignments for ${unreadable.join(' and ')} could not be read`,
+      'Check the device inventory, assignment links and program list access, then re-run.');
+    return;
+  }
   if (moved === undefined) {
     report.add('assignment.move-retargets', 'manual', 'no assignment move was observed before the deadline', {
       action:
@@ -696,7 +733,7 @@ async function runIsolationCheck(
   eligible: Set<string>,
   intent: ControlIntent,
 ): Promise<void> {
-  const { report, devices } = options;
+  const { report } = options;
   if (options.driver.seedOverlappingConnection === undefined) {
     report.skip(
       'isolation.connection-scope',
@@ -722,21 +759,11 @@ async function runIsolationCheck(
 
   try {
     const snapshot = await discovery.reconcile(CAPABILITY_PATH, eligible);
-    const visible = new Set(snapshot.devices.map((device) => device.lFDI));
-    const expected = new Set([devices.alpha.lfdi, devices.beta.lfdi]);
-    const foreign = [...visible].filter((lfdi) => !expected.has(lfdi));
-    if (foreign.length === 0) {
-      report.pass(
-        'isolation.connection-scope',
-        'a second connection reusing the same program and control identifiers remained invisible to this one',
-      );
-    } else {
-      report.fail(
-        'isolation.connection-scope',
-        `${foreign.length} EndDevice(s) from another connection were visible on this one`,
-        'Scope every resource to its connection. Program and control identifiers may legitimately collide across connections.',
-      );
-    }
+    if (!completeRead(snapshot, eligible)) throw new Error('unexpected devices or incomplete assignment reads');
+    report.pass(
+      'isolation.connection-scope',
+      'a second connection reusing the same program and control identifiers remained invisible to this one',
+    );
   } catch (error) {
     report.fail(
       'isolation.connection-scope',

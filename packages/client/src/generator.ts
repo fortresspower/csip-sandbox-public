@@ -1,4 +1,11 @@
-export interface SiteFixture { lFDI: string; nameplateW: number; capacityWh: number; initialSoC: number; }
+export interface SiteFixture {
+  lFDI: string;
+  nameplateW: number;
+  maxChargeRateW?: number;
+  maxDischargeRateW?: number;
+  capacityWh: number;
+  initialSoC: number;
+}
 export interface Snapshot { lFDI: string; realPowerW: number; reactivePowerVar: number; voltageV: number; frequencyHz: number; soc: number; connected: boolean; }
 
 export class SyntheticGenerator {
@@ -10,6 +17,11 @@ export class SyntheticGenerator {
   constructor(private readonly fx: SiteFixture) {
     this.soc = fx.initialSoC;
     this.maxLimitW = fx.nameplateW;
+  }
+  setFixedPower(hundredths: number) {
+    // The battery model counts charging as positive. The wire counts delivery as positive.
+    const rate = hundredths < 0 ? this.fx.maxChargeRateW : this.fx.maxDischargeRateW;
+    this.setpointW = hundredths === 0 ? 0 : -hundredths * (rate ?? this.fx.nameplateW) / 10_000;
   }
   setDischargeSetpoint(watts: number) { this.setpointW = -Math.abs(watts); }
   setChargeSetpoint(watts: number) { this.setpointW = Math.abs(watts); }

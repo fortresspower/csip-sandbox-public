@@ -1,3 +1,4 @@
+import { serializeMirrorMeterReading, serializeMirrorMeterReadingList } from '@fortress-csip/protocol';
 import { runAdminCommand } from '../../../scripts/server-admin.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Server } from 'node:http';
@@ -126,7 +127,7 @@ describe('production-shaped partner loop', () => {
       mRID: 'device-alpha-discharge',
       start: clock,
       duration: 300,
-      opModFixedW: -3_000,
+      opModFixedW: 3_000,
     });
     const dispatched: ControlIntent[] = [];
     const session = new CsipSession({
@@ -189,7 +190,7 @@ describe('production-shaped partner loop', () => {
       mRID: 'device-beta-charge',
       start: clock,
       duration: 300,
-      opModFixedW: 1_000,
+      opModFixedW: -1_000,
     });
     await session.runOnce(snapshot);
     expect(dispatched.at(-1)).toMatchObject({ wireMrid: 'device-beta-charge', assignedLFDIs: [DEVICE_BETA] });
@@ -596,7 +597,7 @@ describe('assigned grid settings', () => {
     }
   });
 
-  it('keeps legacy fixed watts active and listed until normal history cleanup', async () => {
+  it('keeps fixed-power events active and listed until normal history cleanup', async () => {
     const { admin, resources, program, advance, transport, domain } = await setup();
     try {
       const { controlListHref } = await program();
@@ -743,4 +744,32 @@ describe('assigned grid settings', () => {
       transport.close();
     }
   });
+});
+
+it('updates a registered mirror atomically from a list or a single reading', async () => {
+  const now = () => 100;
+  const persistence = new MemoryPartnerPersistence({ now });
+  const { app, domain } = makePartnerApp({ persistence, resolveConnection: () => 'test', now });
+  await domain.createConnection('test', AGGREGATOR);
+  await domain.registerDevice('test', DEVICE_ALPHA);
+  const { mirror } = await domain.registerMirror('test', {
+    deviceLFDI: DEVICE_ALPHA, mRID: 'AA', MirrorMeterReadings: [],
+    MirrorMeterReadingDefinitions: ['01', '02'].map(mRID => ({ mRID, ReadingType: { uom: 38, phase: 1 } })),
+  });
+  const reading = (mRID: string, value: number) => ({
+    mRID, ReadingType: { uom: 38 as const, phase: 1 }, Reading: { value, timePeriod: { start: 10, duration: 60 } },
+  });
+  const post = (xml: string) => request(app).post(`/sep2/r/${mirror.token}/mirror`).type('application/sep+xml').send(xml);
+  const values = async () => (await domain.mirrors('test'))[0].readings.map(r => r.latest?.value);
+  await post(serializeMirrorMeterReading(reading('01', 1))).expect(204);
+  await post(serializeMirrorMeterReadingList([reading('01', 2), reading('02', 3)])).expect(204);
+  expect(await values()).toEqual([2, 3]);
+  const bad = reading('02', 5);
+  bad.ReadingType.phase = 2;
+  await post(serializeMirrorMeterReadingList([reading('01', 4), bad])).expect(422);
+  await post(serializeMirrorMeterReadingList([reading('01', 4), reading('03', 5)])).expect(422);
+  await post(serializeMirrorMeterReadingList([reading('01', 4), bad]).replace('<value>5</value>', '')).expect(400);
+  await post(serializeMirrorMeterReadingList([reading('01', 4), reading('02', 1.5)])).expect(400);
+  expect(await values()).toEqual([2, 3]);
+  expect(await domain.telemetry('test')).toHaveLength(2);
 });

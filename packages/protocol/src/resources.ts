@@ -2,6 +2,8 @@ import type { UomCode } from './uom.js';
 
 export interface Sep2List<T> {
   all: number;
+  /** When true, all is only the size of this page. */
+  allOmitted?: boolean;
   results: number;
   items: T[];
   pollRate?: number;
@@ -62,7 +64,8 @@ export interface DERControlBase {
   opModVoltWatt?: string;
   opModConnect?: boolean;   // BASIC-009
   opModMaxLimW?: number;    // BASIC-010, watts ceiling
-  opModFixedW?: number;     // BASIC-013/014, signed watts setpoint (+ charge / - discharge)
+  /** Hundredths of a percent of setMaxChargeRateW (negative) or setMaxW or setMaxDischargeRateW (positive). */
+  opModFixedW?: number;
 }
 
 export interface EventStatus {
@@ -81,6 +84,8 @@ export interface DERControl {
   creationTime: number;
   EventStatus: EventStatus;
   interval: DateTimeInterval;
+  randomizeStart?: number;
+  randomizeDuration?: number;
   DERControlBase: DERControlBase;
 }
 

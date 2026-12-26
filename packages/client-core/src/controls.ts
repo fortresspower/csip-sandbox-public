@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
-import { controlResponseEffects } from './lifecycle.js';
+import { domain, latestControlEnd, serial, step, type Order } from './control-state.js';
+import { settle } from './poll-responses.js';
+import { deviceHref } from './device-inventory.js';
 import { isCanonicalLfdi } from './identity.js';
 import { CsipDiscoveryError, ResourceClient } from './resource-client.js';
 import {
-  controlAdmissionState,
   type AssignmentSnapshot,
   type SessionStore,
-  type StoredControl,
 } from './session-store.js';
 import type { CsipDerControl, CsipDerControlBase } from './wire-types.js';
 
@@ -23,6 +23,8 @@ export interface ControlIntent {
   creationTime: number;
   eventStatus: number;
   interval: { start: number; duration: number };
+  randomizeStart?: number;
+  randomizeDuration?: number;
   control: CsipDerControlBase;
 }
 
@@ -35,6 +37,9 @@ export interface ControlLifecycleUpdate {
 }
 
 export interface ControlPollResult {
+  /** Controls with conflicting material fields skipped during this poll. */
+  rejectedControlMrids?: string[];
+  unresolvedLFDIs?: string[];
   intents: ControlIntent[];
   lifecycleUpdates: ControlLifecycleUpdate[];
   pollRates: Array<{ controlListHref: string; seconds: number }>;
@@ -68,13 +73,15 @@ export function deriveInternalEventId(connectionId: string, wireMrid: string): s
     .digest('hex')}`;
 }
 
-function materialFingerprint(route: ProgramRoute, control: CsipDerControl): string {
+function materialFingerprint(route: ProgramRoute, control: CsipDerControl, legacyPrimacy?: number): string {
   return createHash('sha256').update(JSON.stringify({
     programMrid: route.mRID,
-    programPrimacy: route.primacy,
+    programPrimacy: legacyPrimacy,
     wireMrid: control.mRID,
     creationTime: control.creationTime,
     interval: control.interval,
+    randomizeStart: legacyPrimacy === undefined ? control.randomizeStart || undefined : undefined,
+    randomizeDuration: legacyPrimacy === undefined ? control.randomizeDuration || undefined : undefined,
     control: control.DERControlBase,
     replyTo: control.replyTo ?? null,
     responseRequired: control.responseRequired,
@@ -84,11 +91,16 @@ function materialFingerprint(route: ProgramRoute, control: CsipDerControl): stri
 function routes(snapshot: AssignmentSnapshot): ProgramRoute[] {
   if (!snapshot.valid) throw new CsipDiscoveryError('cannot poll controls from an invalid assignment snapshot');
   const grouped = new Map<string, ProgramRoute>();
+  const seen = new Set<string>();
   for (const device of snapshot.devices) {
     if (!isCanonicalLfdi(device.lFDI)) {
       throw new CsipDiscoveryError(`assignment snapshot contains invalid LFDI ${device.lFDI}`);
     }
+    if (seen.has(device.lFDI)) throw new CsipDiscoveryError('assignment snapshot contains duplicate LFDI');
+    seen.add(device.lFDI);
+    if (device.unresolved !== undefined) continue;
     for (const program of device.programs) {
+      if (!program.controlListHref) continue;
       if (!Number.isSafeInteger(program.primacy) || program.primacy < 0 || program.primacy > 255) {
         throw new CsipDiscoveryError(`DERProgram ${program.mRID} has invalid primacy`);
       }
@@ -100,7 +112,7 @@ function routes(snapshot: AssignmentSnapshot): ProgramRoute[] {
         listPollRate: program.listPollRate,
         assignedLFDIs: [],
       };
-      if (!route.assignedLFDIs.includes(device.lFDI)) route.assignedLFDIs.push(device.lFDI);
+      if (route.assignedLFDIs.at(-1) !== device.lFDI) route.assignedLFDIs.push(device.lFDI);
       grouped.set(key, route);
     }
   }
@@ -115,189 +127,198 @@ export interface ControlPollerOptions {
 }
 
 export class ControlPoller {
-  readonly #connectionId: string;
-  readonly #resources: ResourceClient;
-  readonly #store: SessionStore;
-  readonly #now: () => number;
+  constructor(private readonly options: ControlPollerOptions) {}
 
-  constructor(options: ControlPollerOptions) {
-    this.#connectionId = options.connectionId;
-    this.#resources = options.resources;
-    this.#store = options.store;
-    this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
+  poll(snapshot: AssignmentSnapshot): Promise<ControlPollResult> {
+    const { store, connectionId } = this.options;
+    return serial(store, 'poll\0' + connectionId, () => this.#poll(snapshot));
   }
 
-  async poll(snapshot: AssignmentSnapshot): Promise<ControlPollResult> {
+  async #poll(snapshot: AssignmentSnapshot): Promise<ControlPollResult> {
+    const { store, resources, connectionId, now = () => Math.floor(Date.now() / 1000) } = this.options;
     const intents: ControlIntent[] = [];
     const lifecycleUpdates: ControlLifecycleUpdate[] = [];
     const pollRates: ControlPollResult['pollRates'] = [];
-    const currentAssignments = new Map<string, string[]>();
-    for (const route of routes(snapshot)) {
-      const list = await this.#resources.derControls(route.controlListHref);
+    const rejected = new Set<string>();
+    const events = new Map<string, {
+      control: CsipDerControl;
+      route: ProgramRoute;
+      fingerprint: string;
+      priorities: Map<string, number>;
+    }>();
+    const outside = outsideInventory(snapshot);
+    const ineligible = new Set(snapshot.devices.filter(d => d.eligible === false).map(d => d.lFDI));
+    const canAdmit = (id: string) => !outside(id) && !ineligible.has(id);
+    const unresolved = new Set(snapshot.devices.filter(d => d.unresolved !== undefined).map(d => d.lFDI));
+    const programs = routes(snapshot);
+    type List = Awaited<ReturnType<ResourceClient['derControls']>>;
+    const lists = new Map<string, List | undefined>();
+    const readable = new Map<ProgramRoute, List>();
+    // Read every list before admitting events. A later failure can affect an earlier route.
+    for (const route of programs) {
+      let href: string;
+      try { href = deviceHref(resources, route.controlListHref); }
+      catch {
+        for (const id of route.assignedLFDIs) unresolved.add(id);
+        continue;
+      }
+      if (!lists.has(href)) {
+        try {
+          const list = await resources.derControls(route.controlListHref);
+          for (const control of list.items) this.#validate(control);
+          lists.set(href, list);
+        } catch {
+          lists.set(href, undefined);
+        }
+      }
+      const list = lists.get(href);
+      if (list) readable.set(route, list);
+      else for (const id of route.assignedLFDIs) unresolved.add(id);
+    }
+    for (const [route, list] of readable) {
+      const assigned = route.assignedLFDIs.filter(id => !unresolved.has(id));
       // DERProgramList supplies the function set rate. Honor explicit rates on older control lists.
       const seconds = list.pollRate ?? route.listPollRate;
       if (seconds !== undefined) pollRates.push({ controlListHref: route.controlListHref, seconds });
       for (const control of list.items) {
-        const eventId = deriveInternalEventId(this.#connectionId, control.mRID);
-        currentAssignments.set(eventId, [...route.assignedLFDIs]);
-        const { opModVoltVar, opModVoltWatt } = control.DERControlBase;
-        if (opModVoltVar) this.#resources.canonicalHref(opModVoltVar);
-        if (opModVoltWatt) this.#resources.canonicalHref(opModVoltWatt);
-        if (control.href) this.#resources.canonicalHref(control.href);
-        if (control.replyTo) this.#resources.canonicalHref(control.replyTo);
-        const responseFlags = Number.parseInt(control.responseRequired, 16);
-        if ((responseFlags & ~0x07) !== 0) {
-          throw new CsipDiscoveryError(`control ${control.mRID} uses reserved responseRequired bits`);
-        }
-        if (responseFlags !== 0) {
-          if (!control.replyTo) throw new CsipDiscoveryError(`control ${control.mRID} requests a response without replyTo`);
-        }
-        if (!Number.isSafeInteger(control.EventStatus.currentStatus)
-          || control.EventStatus.currentStatus < 0
-          || control.EventStatus.currentStatus > 4) {
-          throw new CsipDiscoveryError(`control ${control.mRID} has invalid EventStatus.currentStatus`);
-        }
-        if (!Number.isSafeInteger(control.creationTime)
-          || !Number.isSafeInteger(control.interval.start)
-          || !Number.isSafeInteger(control.interval.duration)
-          || control.interval.duration < 0) {
-          throw new CsipDiscoveryError(`control ${control.mRID} has invalid event timing`);
-        }
+        const eventId = deriveInternalEventId(connectionId, control.mRID);
         const fingerprint = materialFingerprint(route, control);
-        const existing = await this.#store.loadControl(eventId);
-        if (existing) {
-          if (existing.materialFingerprint !== fingerprint) throw new ControlRevisionError(control.mRID);
-          const update = this.#statusUpdate(existing, control.EventStatus.currentStatus);
-          if (update) {
-            const shouldDeliver = await this.#settleTerminalUpdate(
-              existing,
-              control.EventStatus.currentStatus,
-              update,
-              `${update.internalEventId}\0${control.EventStatus.currentStatus}`,
-            );
-            if (shouldDeliver) lifecycleUpdates.push(update);
-          } else if (existing.lastStatus !== control.EventStatus.currentStatus
-            && !isTerminalStatus(existing.lastStatus)) {
-            await this.#store.saveControl({ ...existing, lastStatus: control.EventStatus.currentStatus });
-          }
+        const event = events.get(eventId) ?? {
+          control, route, fingerprint, priorities: new Map<string, number>(),
+        };
+        if (event.fingerprint !== fingerprint) {
+          rejected.add(control.mRID);
           continue;
         }
-
+        // A terminal status on any copy takes precedence over an active copy.
+        if (control.EventStatus.currentStatus > event.control.EventStatus.currentStatus) event.control = control;
+        for (const id of assigned) {
+          event.priorities.set(id, Math.min(event.priorities.get(id) ?? route.primacy, route.primacy));
+        }
+        events.set(eventId, event);
+      }
+    }
+    const assignments = new Map(snapshot.devices.map(d => [d.lFDI, new Set(d.programs.map(p => p.mRID))]));
+    const ids = new Set(events.keys());
+    for (const record of await store.listControls()) {
+      if (record.intent.connectionId === connectionId) ids.add(record.internalEventId);
+    }
+    for (const eventId of ids) {
+      const event = events.get(eventId);
+      if (event && rejected.has(event.control.mRID)) continue;
+      await step(store, eventId, async existing => {
+        if (existing && event && existing.materialFingerprint !== event.fingerprint
+          && (existing.intent.randomizeStart !== undefined || existing.intent.randomizeDuration !== undefined
+            || existing.materialFingerprint !== materialFingerprint(event.route, event.control, existing.intent.programPrimacy))) {
+          rejected.add(event.control.mRID);
+          return;
+        }
+        const status = event?.control.EventStatus.currentStatus;
+        if (existing) {
+          const { intent, admissionState: state } = existing;
+          if (existing.lastStatus >= 2 || state === 'withdrawn' || state === 'terminal-rejected') return;
+          const pending = state === 'pending';
+          const time = now();
+          const ended = time >= latestControlEnd(intent);
+          const extended = !pending && time >= intent.interval.start + intent.interval.duration;
+          const narrowed = pending && intent.assignedLFDIs.some(id => !canAdmit(id));
+          const ids = narrowed ? intent.assignedLFDIs.filter(canAdmit) : intent.assignedLFDIs;
+          const prior = new Set(existing.pendingRemovalLFDIs);
+          const finished = new Set(existing.completedLFDIs);
+          const terminal = status !== undefined && status >= 2;
+          const removed = new Set(ids.filter(id => {
+            if (finished.has(id)) return false;
+            if (prior.has(id)) return true;
+            if (terminal || ended || unresolved.has(id) || outside(id)) return false;
+            return extended ? !assignments.get(id)?.has(intent.programMrid) : !event?.priorities.has(id);
+          }));
+          const allRemoved = removed.size > 0 && ids.every(id => finished.has(id) || removed.has(id));
+          const last = allRemoved ? 2 : status ?? existing.lastStatus;
+          const expired = pending && (ended || !ids.length);
+          if (!expired && !narrowed && last === existing.lastStatus
+            && [...prior].every(id => removed.has(id)) && [...removed].every(id => prior.has(id))) return;
+          existing.lastStatus = last;
+          if (narrowed) existing.intent = { ...intent, assignedLFDIs: ids };
+          if (removed.size) existing.pendingRemovalLFDIs = [...removed];
+          else delete existing.pendingRemovalLFDIs;
+          if (expired) existing.admissionState = 'withdrawn';
+          if (state === 'uncertain' || (!terminal && !removed.size)) await store.saveControl(existing);
+          else lifecycleUpdates.push(...await settle(store, existing, time));
+          return;
+        }
+        if (!event) return;
+        const { control, route, fingerprint, priorities } = event;
+        // Observation of an existing order does not authorize a new handover.
+        for (const id of priorities.keys()) if (!canAdmit(id)) priorities.delete(id);
+        if (!priorities.size && control.EventStatus.currentStatus < 2) return;
+        let programPrimacy = 255;
+        for (const priority of priorities.values()) programPrimacy = Math.min(programPrimacy, priority);
         const intent: ControlIntent = {
           family: 'csip',
-          connectionId: this.#connectionId,
+          connectionId,
           internalEventId: eventId,
           wireMrid: control.mRID,
           programMrid: route.mRID,
-          programPrimacy: route.primacy,
-          assignedLFDIs: [...route.assignedLFDIs],
+          programPrimacy,
+          assignedLFDIs: [...priorities.keys()],
           ...(control.replyTo ? { replyTo: control.replyTo } : {}),
           responseRequired: control.responseRequired,
           creationTime: control.creationTime,
           eventStatus: control.EventStatus.currentStatus,
           interval: { ...control.interval },
+          ...(control.randomizeStart !== undefined ? { randomizeStart: control.randomizeStart } : {}),
+          ...(control.randomizeDuration !== undefined ? { randomizeDuration: control.randomizeDuration } : {}),
           control: { ...control.DERControlBase },
         };
-        const dispatchable = control.EventStatus.currentStatus === 0 || control.EventStatus.currentStatus === 1;
-        const stored: StoredControl = {
-          internalEventId: eventId,
-          materialFingerprint: fingerprint,
-          lastStatus: control.EventStatus.currentStatus,
-          intent,
-          admissionState: dispatchable ? 'pending' : 'withdrawn',
+        const live = intent.eventStatus < 2 && now() < latestControlEnd(intent);
+        const stored: Order = {
+          internalEventId: eventId, materialFingerprint: fingerprint, lastStatus: intent.eventStatus,
+          intent, admissionState: live ? 'pending' : 'withdrawn', finalStatusByLFDI: {},
         };
-        await this.#store.saveControl(stored);
-        if (dispatchable) intents.push(intent);
-      }
+        await store.saveControl(stored);
+        if (live) intents.push(intent);
+      });
     }
-    for (const existing of await this.#store.listControls()) {
-      if (!this.#assignmentRemovalRequiresStandDown(existing, currentAssignments.get(existing.internalEventId))) {
-        continue;
-      }
-      const update: ControlLifecycleUpdate = {
-        connectionId: this.#connectionId,
-        internalEventId: existing.internalEventId,
-        wireMrid: existing.intent.wireMrid,
-        assignedLFDIs: [...existing.intent.assignedLFDIs],
-        kind: 'cancelled',
-      };
-      const shouldDeliver = await this.#settleTerminalUpdate(
-        existing,
-        2,
-        update,
-        `${update.internalEventId}\0assignment-removed`,
-      );
-      if (shouldDeliver) lifecycleUpdates.push(update);
-    }
-    return { intents, lifecycleUpdates, pollRates };
-  }
-
-  #assignmentRemovalRequiresStandDown(
-    existing: StoredControl,
-    currentAssignedLFDIs: readonly string[] | undefined,
-  ): boolean {
-    if (existing.lastStatus !== 0 && existing.lastStatus !== 1) return false;
-    const end = existing.intent.interval.start + existing.intent.interval.duration;
-    if (this.#now() >= end) return false;
-    if (!currentAssignedLFDIs) return true;
-    const current = new Set(currentAssignedLFDIs);
-    return existing.intent.assignedLFDIs.some((lFDI) => !current.has(lFDI));
-  }
-
-  #statusUpdate(existing: StoredControl, status: number): ControlLifecycleUpdate | undefined {
-    if (existing.lastStatus === status) return undefined;
-    const kind = status === 2 || status === 3 ? 'cancelled' : status === 4 ? 'superseded' : undefined;
-    if (!kind) return undefined;
+    domain(store).rounds.set(connectionId, { canAdmit, rejected });
     return {
-      connectionId: this.#connectionId,
-      internalEventId: existing.internalEventId,
-      wireMrid: existing.intent.wireMrid,
-      assignedLFDIs: [...existing.intent.assignedLFDIs],
-      kind,
+      intents: intents.filter(intent => now() < latestControlEnd(intent)), lifecycleUpdates, pollRates,
+      ...(rejected.size ? { rejectedControlMrids: [...rejected] } : {}),
+      ...(unresolved.size ? { unresolvedLFDIs: [...unresolved] } : {}),
     };
   }
 
-  async #settleTerminalUpdate(
-    existing: StoredControl,
-    status: number,
-    update: ControlLifecycleUpdate,
-    lifecycleEffectId: string,
-  ): Promise<boolean> {
-    const admissionState = controlAdmissionState(existing);
-    if (admissionState === 'uncertain') {
-      // The sink may already have accepted this control. Preserve it as pending so dispatch can
-      // reconcile the stable internalEventId before cancellation is allowed to settle the record.
-      await this.#store.saveControl({ ...existing, lastStatus: status });
-      return false;
+  #validate(control: CsipDerControl): void {
+    const { resources } = this.options;
+    const { opModVoltVar, opModVoltWatt } = control.DERControlBase;
+    if (opModVoltVar) resources.canonicalHref(opModVoltVar);
+    if (opModVoltWatt) resources.canonicalHref(opModVoltWatt);
+    if (control.href) resources.canonicalHref(control.href);
+    if (control.replyTo) resources.canonicalHref(control.replyTo);
+    const responseFlags = Number.parseInt(control.responseRequired, 16);
+    if ((responseFlags & ~0x07) !== 0) {
+      throw new CsipDiscoveryError(`control ${control.mRID} uses reserved responseRequired bits`);
     }
-    if (admissionState === 'pending') {
-      await this.#store.completeControlAdmission(
-        { ...existing, lastStatus: status, admissionState: 'withdrawn' },
-        controlResponseEffects(
-          existing.intent,
-          update.kind === 'cancelled' ? 6 : 7,
-          this.#now(),
-        ),
-      );
-      return false;
+    if (responseFlags !== 0) {
+      if (!control.replyTo) throw new CsipDiscoveryError(`control ${control.mRID} requests a response without replyTo`);
     }
-    if (admissionState !== 'accepted') {
-      await this.#store.saveControl({ ...existing, lastStatus: status });
-      return false;
+    if (!Number.isSafeInteger(control.EventStatus.currentStatus)
+      || control.EventStatus.currentStatus < 0
+      || control.EventStatus.currentStatus > 4) {
+      throw new CsipDiscoveryError(`control ${control.mRID} has invalid EventStatus.currentStatus`);
     }
-    await this.#store.completeControlAdmission(
-      { ...existing, lastStatus: status },
-      controlResponseEffects(
-        existing.intent,
-        update.kind === 'cancelled' ? 6 : 7,
-        this.#now(),
-      ),
-      [{ id: lifecycleEffectId, update, sent: false }],
-    );
-    return true;
+    if (!Number.isSafeInteger(control.creationTime)
+      || !Number.isSafeInteger(control.interval.start)
+      || !Number.isSafeInteger(control.interval.duration)
+      || !Number.isSafeInteger(control.randomizeStart ?? 0)
+      || !Number.isSafeInteger(control.randomizeDuration ?? 0)
+      || control.interval.duration < 0) {
+      throw new CsipDiscoveryError(`control ${control.mRID} has invalid event timing`);
+    }
   }
 }
 
-function isTerminalStatus(status: number): boolean {
-  return status === 2 || status === 3 || status === 4;
+function outsideInventory(snapshot: AssignmentSnapshot) {
+  const unknown = new Set(snapshot.unknownLFDIs);
+  const known = snapshot.goneLFDIs && new Set([...snapshot.goneLFDIs, ...snapshot.devices.map(d => d.lFDI)]);
+  return (id: string) => known ? !known.has(id) : unknown.has(id);
 }

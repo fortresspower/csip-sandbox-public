@@ -1,3 +1,4 @@
+import { deviceHref, indexEndDevices } from './device-inventory.js';
 import { createHash } from 'node:crypto';
 import {
   checkedReadingValue,
@@ -191,16 +192,25 @@ export class TelemetryPublisher {
     const endDevices = fleet.endDevices;
     const usagePointListHref = capability.MirrorUsagePointListLink;
     const usagePoints = await this.#resources.mirrorUsagePoints(usagePointListHref);
-    const devicesByLfdi = new Map<string, (typeof endDevices)[number] | null>();
-    for (const device of endDevices) {
-      const lFDI = tryNormalizeLfdi(device.lFDI) ?? device.lFDI;
-      devicesByLfdi.set(lFDI, devicesByLfdi.has(lFDI) ? null : device);
-    }
+    const { byLfdi, classify } = indexEndDevices(this.#resources, endDevices);
+    const targets = [...eligibleLFDIs].filter(lFDI => {
+      const device = classify(lFDI);
+      if (device === 'invalid-link') this.#quarantineEntry({ lFDI, reason: device });
+      return typeof device !== 'string';
+    });
     // Registered reading routes are recognized by their stable mRIDs, so they never make a
     // pre-provisioned standard MirrorUsagePoint look ambiguous.
     const ownedMrids = new Set<string>();
-    for (const lFDI of eligibleLFDIs) {
-      for (const field of TELEMETRY_METER_FIELDS) ownedMrids.add(telemetryReadingIdentity(lFDI, field).usagePointMrid);
+    // Without registration only existing HexBinary128 identifiers can match.
+    const listed = new Set<string>();
+    if (!register) for (const { mRID } of usagePoints) {
+      if (/^[0-9A-F]{32}$/.test(mRID)) listed.add(mRID);
+    }
+    if (register || listed.size) for (const lFDI of targets) {
+      for (const field of TELEMETRY_METER_FIELDS) {
+        const { usagePointMrid } = telemetryReadingIdentity(lFDI, field);
+        if (register || listed.has(usagePointMrid)) ownedMrids.add(usagePointMrid);
+      }
     }
     interface UsagePointRoute {
       href?: string;
@@ -234,7 +244,7 @@ export class TelemetryPublisher {
     usagePoints.length = 0;
     const derReads = new Map<string, Promise<Awaited<ReturnType<ResourceClient['ders']>>>>();
     const readDers = (href: string): Promise<Awaited<ReturnType<ResourceClient['ders']>>> => {
-      const canonical = this.#resources.canonicalHref(href);
+      const canonical = deviceHref(this.#resources, href);
       let pending = derReads.get(canonical);
       if (!pending) {
         pending = this.#resources.ders(href);
@@ -247,10 +257,10 @@ export class TelemetryPublisher {
       location?: string;
       error?: unknown;
     }
-    const discovered = await mapConcurrent([...eligibleLFDIs], this.#concurrency, async (lFDI) => {
+    const locationUses = new Map<string, number>();
+    const discoverDevice = async (lFDI: string) => {
       throwIfAborted(options.signal);
-      const device = devicesByLfdi.get(lFDI);
-      if (!device) throw new CsipDiscoveryError(`telemetry requires one EndDevice for LFDI ${lFDI}`);
+      const device = byLfdi.get(lFDI)!;
       const routes = usagePointsByLfdi.get(lFDI);
       const standard = register ? undefined : routes?.standard;
       const extension = routes?.extension;
@@ -261,8 +271,8 @@ export class TelemetryPublisher {
       if (extension && !extension.href) {
         throw new CsipDiscoveryError(`extension MUP has no href for LFDI ${lFDI}`);
       }
-      if (standard?.href) this.#resources.canonicalHref(standard.href);
-      if (extension?.href) this.#resources.canonicalHref(extension.href);
+      if (standard?.href) deviceHref(this.#resources, standard.href);
+      if (extension?.href) deviceHref(this.#resources, extension.href);
       const advertisedRate = standard?.postRate ?? MIN_TELEMETRY_INTERVAL_SECONDS;
       if (!Number.isSafeInteger(advertisedRate) || advertisedRate <= 0) {
         throw new CsipDiscoveryError(`standard MUP has invalid postRate for LFDI ${lFDI}`);
@@ -276,6 +286,7 @@ export class TelemetryPublisher {
       let derCapabilityHref: string | undefined;
       if (device.DERListLink) {
         const ders = await readDers(device.DERListLink);
+        for (const der of ders) if (der.href !== undefined) deviceHref(this.#resources, der.href);
         const statusLinks = [...new Set(ders.flatMap((der) => der.DERStatusLink ? [der.DERStatusLink] : []))];
         const capabilityLinks = [...new Set(ders.flatMap((der) => der.DERCapabilityLink ? [der.DERCapabilityLink] : []))];
         if (statusLinks.length > 1 || capabilityLinks.length > 1) {
@@ -283,8 +294,8 @@ export class TelemetryPublisher {
         }
         derStatusHref = statusLinks[0];
         derCapabilityHref = capabilityLinks[0];
-        if (derStatusHref) this.#resources.canonicalHref(derStatusHref);
-        if (derCapabilityHref) this.#resources.canonicalHref(derCapabilityHref);
+        if (derStatusHref) deviceHref(this.#resources, derStatusHref);
+        if (derCapabilityHref) deviceHref(this.#resources, derCapabilityHref);
       }
       // Only definitions that the server does not already hold are created.
       const registrations: Registration[] = [];
@@ -293,10 +304,9 @@ export class TelemetryPublisher {
           if (registered.byMrid.has(telemetryReadingIdentity(lFDI, field).usagePointMrid)) continue;
           throwIfAborted(options.signal);
           try {
-            registrations.push({
-              field,
-              location: await this.#resources.registerMirrorUsagePoint(usagePointListHref, readingDefinition(lFDI, field)),
-            });
+            const location = await this.#resources.registerMirrorUsagePoint(usagePointListHref, readingDefinition(lFDI, field));
+            locationUses.set(location, (locationUses.get(location) ?? 0) + 1);
+            registrations.push({ field, location });
           } catch (error) {
             const lookup = (error instanceof CsipError && error.retryable)
               || (error instanceof CsipProtocolError && (error.status === 204 || error.status === 409));
@@ -319,7 +329,18 @@ export class TelemetryPublisher {
         ...(derCapabilityHref ? { derCapabilityHref } : {}),
       };
       return { profile, registrations };
-    }, options.signal);
+    };
+    const errors: unknown[] = [];
+    const failed = (lFDI: string, error: unknown) => {
+      throwIfAborted(options.signal);
+      if (!(error instanceof CsipError)) throw error;
+      this.#quarantineEntry({ lFDI, reason: errorMessage(error) });
+      // Without one usable device the fault may be the server's, not a device's.
+      if (errors.push(error) === targets.length) throw errors[0];
+    };
+    const results = await mapConcurrent(targets, this.#concurrency, lFDI =>
+      discoverDevice(lFDI).catch(error => failed(lFDI, error)), options.signal);
+    const discovered = results.filter(result => result !== undefined);
     if (!registered) return discovered.map(({ profile }) => profile);
 
     if (discovered.some(({ registrations }) => registrations.length > 0)) {
@@ -328,18 +349,17 @@ export class TelemetryPublisher {
       registered = this.#indexReadingRoutes(await this.#resources.mirrorUsagePoints(usagePointListHref), ownedMrids);
     }
     const inventory = registered;
-    const routeHrefs = new Set<string>();
-    return discovered.map(({ profile, registrations }) => {
-      const readingRoutes = TELEMETRY_METER_FIELDS.map((field) => {
-        const registration = registrations.find((entry) => entry.field === field);
-        const route = this.#readingRoute(profile.lFDI, field, inventory, registration);
-        if (routeHrefs.has(route.href)) {
-          throw new CsipDiscoveryError(`reading route Location ${route.href} is reused`);
-        }
-        routeHrefs.add(route.href);
-        return route;
-      });
-      return { ...profile, readingRoutes };
+    return discovered.flatMap(({ profile, registrations }) => {
+      try {
+        const readingRoutes = TELEMETRY_METER_FIELDS.map((field) => {
+          const registration = registrations.find((entry) => entry.field === field);
+          return this.#readingRoute(profile.lFDI, field, inventory, registration, locationUses);
+        });
+        return { ...profile, readingRoutes };
+      } catch (error) {
+        failed(profile.lFDI, error);
+        return [];
+      }
     });
   }
 
@@ -354,7 +374,7 @@ export class TelemetryPublisher {
       if (usagePoint.href) {
         let href: string | undefined;
         try {
-          href = this.#resources.canonicalHref(usagePoint.href);
+          href = deviceHref(this.#resources, usagePoint.href);
         } catch {
           // An unusable href cannot collide with a usable reading route; it is never followed.
         }
@@ -370,6 +390,7 @@ export class TelemetryPublisher {
     field: TelemetryMeterField,
     inventory: ReadingRouteInventory,
     registration: { location?: string; error?: unknown } | undefined,
+    locationUses: ReadonlyMap<string, number>,
   ): TelemetryReadingRoute {
     const { usagePointMrid, readingMrid } = telemetryReadingIdentity(lFDI, field);
     const matches = inventory.byMrid.get(usagePointMrid) ?? [];
@@ -393,15 +414,19 @@ export class TelemetryPublisher {
     if (conflicting) {
       throw new CsipDiscoveryError(`${field} MirrorUsagePoint ${usagePointMrid} does not hold the expected reading definition`);
     }
-    const listedHref = usagePoint.href ? this.#resources.canonicalHref(usagePoint.href) : undefined;
+    const listedHref = usagePoint.href ? deviceHref(this.#resources, usagePoint.href) : undefined;
     if (registration?.location && listedHref && listedHref !== registration.location) {
       throw new CsipDiscoveryError(`${field} registration Location ${registration.location} does not match the server inventory`);
     }
-    const href = registration?.location ?? listedHref;
+    const href = registration?.location ? deviceHref(this.#resources, registration.location) : listedHref;
     if (!href) throw new CsipDiscoveryError(`${field} MirrorUsagePoint has no href for LFDI ${lFDI}`);
     const users = inventory.hrefUsers.get(href);
     if (users && [...users].some((mRID) => mRID !== usagePointMrid)) {
       throw new CsipDiscoveryError(`reading route Location ${href} is reused by another MirrorUsagePoint`);
+    }
+    // Without a listed owner, a Location given out more than once belongs to nobody.
+    if (!users && (locationUses.get(href) ?? 0) > 1) {
+      throw new CsipDiscoveryError(`reading route Location ${href} is reused`);
     }
     const intervalSeconds = usagePoint.postRate ?? MIN_TELEMETRY_INTERVAL_SECONDS;
     if (!Number.isSafeInteger(intervalSeconds) || intervalSeconds <= 0) {

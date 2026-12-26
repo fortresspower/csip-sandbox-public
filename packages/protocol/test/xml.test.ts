@@ -393,3 +393,14 @@ describe('xml', () => {
     expect(parseMirrorMeterReading(mmrXml)).toEqual(update);
   });
 });
+
+it.each(['-10001', '10001', '1.5'])('rejects invalid opModFixedW %s', value => {
+  expect(() => parseDERControlList(fixture('der-control-list.xml').replace('-3000', value))).toThrow(/opModFixedW/);
+});
+
+it('round trips both signed randomization limits on a control', () => {
+  const [original] = parseDERControlList(fixture('der-control-list.xml')).items;
+  const xml = serializeDERControl({ ...original, randomizeDuration: -10, randomizeStart: 30 }, { listItem: true });
+  const list = parseDERControlList(`<DERControlList xmlns="urn:ieee:std:2030.5:ns">${xml}</DERControlList>`);
+  expect(list.items[0]).toMatchObject({ randomizeDuration: -10, randomizeStart: 30 });
+});

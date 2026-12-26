@@ -39,18 +39,20 @@ export interface CsipResponse {
 }
 
 export interface CsipRequestOptions {
+  signal?: AbortSignal;
   body?: string;
   headers?: Readonly<Record<string, string>>;
 }
 
 export interface CsipTransport {
   readonly origin: string;
+  readonly timeoutMs?: number;
   /** Canonical lowercase aggregator LFDI derived from the client TLS certificate, when configured. */
   readonly aggregatorLfdi?: string;
   request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', href: string, options?: CsipRequestOptions): Promise<CsipResponse>;
   get(href: string): Promise<CsipResponse>;
-  post(href: string, body: string): Promise<CsipResponse>;
-  put(href: string, body: string): Promise<CsipResponse>;
+  post(href: string, body: string, signal?: AbortSignal): Promise<CsipResponse>;
+  put(href: string, body: string, signal?: AbortSignal): Promise<CsipResponse>;
   close(): void;
 }
 

@@ -462,3 +462,99 @@ describe('per-reading-type MirrorUsagePoint registration', () => {
     expect(publisher.diagnostics().pending).toBe(0);
   });
 });
+
+it.each(['status', 'cross-origin', 'empty', 'capability', 'refused', 'device', 'provisioned'])(
+  'isolates a telemetry link failure on the %s path', async fault => {
+    const transport = server();
+    const bad = 'https://other.example/status';
+    transport.provisioned.push(
+      provisionedUsagePoint(fault === 'provisioned' ? bad : '/a', 'first', DEVICE_ALPHA),
+      provisionedUsagePoint('/b', 'second', DEVICE_BETA),
+    );
+    const request = transport.request.bind(transport);
+    transport.request = async (method, href, options) => {
+      const result = await request(method, href, options);
+      if (href.includes('/graph/devices') && fault === 'device') {
+        result.body = result.body.replace('/graph/ders/alpha', '/bad%xy');
+      }
+      if (href.includes('/graph/ders/alpha')) {
+        if (fault === 'refused') return { ...result, status: 403 };
+        if (fault === 'capability') result.body = result.body.replace('DERStatusLink', 'DERCapabilityLink');
+        const link = fault === 'empty' ? '' : fault === 'cross-origin' ? bad : '/bad%xy';
+        if (fault !== 'provisioned') result.body = result.body.replace('/posting/alpha/status', link);
+      }
+      return result;
+    };
+    const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+    const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]));
+    expect(profiles.map(p => p.lFDI)).toEqual([DEVICE_BETA]);
+    expect(publisher.diagnostics().quarantine).toEqual([{ lFDI: DEVICE_ALPHA, reason: expect.any(String) }]);
+  },
+);
+
+it.each(['registration', 'inventory'])('isolates a reading route link failure during %s', async fault => {
+  const transport = server();
+  const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+  if (fault === 'registration') transport.registrationFaults.push('cross-origin');
+  else {
+    await discover(publisher);
+    transport.mirrors[0].href = 'https://other.example/reading';
+  }
+  const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]), {
+    registerReadingTypes: true,
+  });
+  expect(profiles.map(p => p.lFDI)).toEqual([DEVICE_BETA]);
+  expect(profiles[0].readingRoutes).toHaveLength(4);
+  expect(publisher.diagnostics().quarantine).toMatchObject([{ lFDI: DEVICE_ALPHA }]);
+});
+
+it('reports a server failure that leaves no usable device', async () => {
+  const transport = server();
+  transport.provisioned.push(
+    provisionedUsagePoint('/a', 'first', DEVICE_ALPHA),
+    provisionedUsagePoint('/b', 'second', DEVICE_BETA),
+  );
+  const request = transport.request.bind(transport);
+  transport.request = async (method, href, options) => {
+    if (href.includes('/graph/ders/')) throw new CsipRetryableServerError(method, href, 503, 'unavailable');
+    return request(method, href, options);
+  };
+  const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+  await expect(publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA])))
+    .rejects.toMatchObject({ status: 503 });
+});
+
+it.each([false, true])('gives a registration Location used twice to nobody but its listed owner (listed %s)', async listed => {
+  const transport = server();
+  const request = transport.request.bind(transport);
+  const shared = new Map<string, string>();
+  transport.request = async (method, href, options) => {
+    const result = await request(method, href, options);
+    const location = Object.keys(result.headers).find(name => name.toLowerCase() === 'location');
+    if (method === 'POST' && location) {
+      const mirror = transport.mirrors.at(-1)!;
+      const field = mirror.usagePoint.description!;
+      if (field === DESCRIPTIONS.activePowerW) {
+        const first = shared.get(field) ?? mirror.href;
+        shared.set(field, first);
+        result.headers = { ...result.headers, [location]: first };
+      }
+    }
+    if (method === 'GET' && result.body.includes('<MirrorUsagePointList')) {
+      for (const mirror of transport.mirrors.filter(m => m.usagePoint.description === DESCRIPTIONS.activePowerW)) {
+        if (listed && mirror.href === shared.get(DESCRIPTIONS.activePowerW)) continue;
+        result.body = result.body.replace(` href="${mirror.href}"`, '');
+      }
+    }
+    return result;
+  };
+  const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+  const found = publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]), { registerReadingTypes: true });
+  if (!listed) await expect(found).rejects.toThrow(/reused/);
+  else {
+    const [owner, ...others] = await found;
+    expect(others).toEqual([]);
+    expect(owner.lFDI).toBe(transport.mirrors.find(m => m.href === shared.get(DESCRIPTIONS.activePowerW))!.usagePoint.deviceLFDI);
+    expect(publisher.diagnostics().quarantine).toEqual([{ lFDI: expect.any(String), reason: expect.stringMatching(/reused/) }]);
+  }
+});

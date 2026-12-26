@@ -1,5 +1,5 @@
 import type { ControlIntent, ControlLifecycleUpdate } from './controls.js';
-import type { CsipDerControlResponse } from './wire-types.js';
+import type { CsipDerControlResponse, CsipResponseStatus } from './wire-types.js';
 
 export interface StoredEndDevice {
   lFDI: string;
@@ -11,6 +11,7 @@ export interface AssignedProgram {
   mRID: string;
   href?: string;
   primacy: number;
+  /** Empty when the program has no event list. */
   controlListHref: string;
   defaultControlHref?: string;
   listPollRate?: number;
@@ -20,13 +21,25 @@ export interface AssignedProgram {
 
 export interface DeviceAssignment {
   lFDI: string;
+  /** False when programs are observed only for earlier handovers. Omission permits admission. */
+  eligible?: boolean;
   href?: string;
   programs: AssignedProgram[];
+  /** The device could not be read. Its empty programs array is not authoritative. */
+  unresolved?: string;
+  /** Last readable programs while the device is unresolved. */
+  lastProgramMrids?: string[];
 }
 
 export interface AssignmentSnapshot {
   valid: boolean;
   devices: DeviceAssignment[];
+  /** When supplied, unlisted devices outside this set are outside the caller's inventory. */
+  goneLFDIs?: string[];
+  unknownLFDIs?: string[];
+  invalidLFDIs?: string[];
+  /** Membership hints only, retained across failed inventory reads. */
+  lastProgramsByLFDI?: Record<string, string[]>;
   error?: string;
 }
 
@@ -48,6 +61,16 @@ export interface StoredControl {
   lastStatus: number;
   intent: ControlIntent;
   admissionState: ControlAdmissionState;
+  /** Departures to settle after reconciling the original, possibly admitted intent. */
+  pendingRemovalLFDIs?: string[];
+  /** Former recipients retained for late host reports after a partial departure. */
+  removedLFDIs?: string[];
+  /** Presence marks normalized records. A null choice requires manual reconciliation. */
+  finalStatusByLFDI?: Record<string, CsipResponseStatus | null>;
+  /** Execution reports awaiting the outcome of the exact uncertain dispatch. */
+  provisionalResponses?: StoredResponseEffect[];
+  /** First final host reports, independent of response delivery. */
+  completedLFDIs?: string[];
 }
 
 /** Maps 0.3.x durable records to the conservative 0.4 admission model at read time. */
@@ -58,6 +81,15 @@ export function controlAdmissionState(control: StoredControl): ControlAdmissionS
 }
 
 export interface StoredResponseEffect {
+  /**
+   * Preserve the source of final responses. On accepted orders an unmarked legacy
+   * cancellation or supersession alone cannot prove that the host stopped the order.
+   */
+  origin?: 'poll' | 'host';
+  /** Preserve this flag when an effect was retired without a POST (sent is true). */
+  discarded?: true;
+  /** Persisted before a final POST, even when its result is unknown. */
+  attempted?: true;
   id: string;
   internalEventId: string;
   href: string;
@@ -84,7 +116,10 @@ export interface SessionStore {
   saveAssignmentSnapshot(snapshot: AssignmentSnapshot): Promise<void>;
   loadControl(internalEventId: string): Promise<StoredControl | undefined>;
   saveControl(control: StoredControl): Promise<void>;
-  /** Atomically records terminal admission bookkeeping and its deterministic response effects. */
+  /**
+   * Atomically replace the control and insert missing effects. Only a host final
+   * may replace a matching unsent, unattempted poll effect.
+   */
   completeControlAdmission(
     control: StoredControl,
     responseEffects: readonly StoredResponseEffect[],
@@ -170,7 +205,10 @@ export class MemorySessionStore implements SessionStore {
   ): Promise<void> {
     this.#controls.set(control.internalEventId, copy(control));
     for (const effect of responseEffects) {
-      if (!this.#responses.has(effect.id)) this.#responses.set(effect.id, copy(effect));
+      const prior = this.#responses.get(effect.id);
+      if (!prior || (effect.origin === 'host' && prior.origin === 'poll' && !prior.attempted && !prior.sent)) {
+        this.#responses.set(effect.id, copy(effect));
+      }
     }
     for (const effect of lifecycleEffects) {
       if (!this.#lifecycle.has(effect.id)) this.#lifecycle.set(effect.id, copy(effect));

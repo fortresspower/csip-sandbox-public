@@ -1,10 +1,8 @@
-import { CsipDiscoveryError, ResourceClient } from './resource-client.js';
+import { claim, domain, effectsFor, isFinalResponse, markCompleted, members, recover, rememberHolds, responseId, retain, saveHolds, serial, step, type Order } from './control-state.js';
+import { DEFAULT_WORK_CONCURRENCY, mapConcurrent } from './concurrency.js';
+import { CsipDiscoveryError, type ResourceClient } from './resource-client.js';
 import type { ControlIntent } from './controls.js';
-import {
-  controlAdmissionState,
-  type SessionStore,
-  type StoredResponseEffect,
-} from './session-store.js';
+import type { SessionStore, StoredResponseEffect } from './session-store.js';
 import type { CsipResponseStatus } from './wire-types.js';
 
 export type LifecycleOutcome =
@@ -30,39 +28,6 @@ const OUTCOME_STATUS: Readonly<Record<LifecycleOutcome, CsipResponseStatus>> = {
   failed: 253,
 };
 
-function requiredBit(status: CsipResponseStatus): number {
-  if (status === 1) return 0;
-  if (status === 11) return 2;
-  return 1;
-}
-
-function responseRequested(responseRequired: string, status: CsipResponseStatus): boolean {
-  return (Number.parseInt(responseRequired, 16) & (1 << requiredBit(status))) !== 0;
-}
-
-export async function queueControlResponse(
-  store: SessionStore,
-  intent: ControlIntent,
-  status: CsipResponseStatus,
-  createdDateTime: number,
-  endDeviceLfdi?: string,
-): Promise<number> {
-  const effects = await pendingControlResponseEffects(
-    store,
-    intent,
-    status,
-    createdDateTime,
-    endDeviceLfdi,
-  );
-  if (effects.length === 0) return 0;
-  if (store.saveResponseEffects) {
-    await store.saveResponseEffects(effects);
-  } else {
-    for (const effect of effects) await store.saveResponseEffect(effect);
-  }
-  return effects.length;
-}
-
 /** Builds deterministic response effects without consulting or mutating durable state. */
 export function controlResponseEffects(
   intent: ControlIntent,
@@ -70,7 +35,8 @@ export function controlResponseEffects(
   createdDateTime: number,
   endDeviceLfdi?: string,
 ): StoredResponseEffect[] {
-  if (!responseRequested(intent.responseRequired, status)) return [];
+  const flag = status === 1 ? 1 : status === 11 ? 4 : 2;
+  if (!(Number.parseInt(intent.responseRequired, 16) & flag)) return [];
   if (!intent.replyTo) {
     throw new CsipDiscoveryError(`control ${intent.wireMrid} requests a response without replyTo`);
   }
@@ -82,7 +48,8 @@ export function controlResponseEffects(
     throw new CsipDiscoveryError(`control ${intent.wireMrid} is not assigned to EndDevice ${endDeviceLfdi}`);
   }
   return recipients.map((lFDI) => ({
-    id: `${intent.internalEventId}\0${lFDI}\0${status}`,
+    id: responseId(intent.internalEventId, lFDI, status),
+    ...(status === 6 || status === 7 ? { origin: 'host' as const } : {}),
     internalEventId: intent.internalEventId,
     href: replyTo,
     response: { createdDateTime, endDeviceLFDI: lFDI, status, subject: intent.wireMrid },
@@ -90,22 +57,54 @@ export function controlResponseEffects(
   }));
 }
 
-export async function pendingControlResponseEffects(
-  store: SessionStore,
-  intent: ControlIntent,
-  status: CsipResponseStatus,
-  createdDateTime: number,
-  endDeviceLfdi?: string,
+export async function queueControlResponse(
+  store: SessionStore, intent: ControlIntent, status: CsipResponseStatus, time: number, device?: string,
+): Promise<number> {
+  return (await report(store, intent.internalEventId, status, time, device, true)).length;
+}
+
+export function pendingControlResponseEffects(
+  store: SessionStore, intent: ControlIntent, status: CsipResponseStatus, time: number, device?: string,
 ): Promise<StoredResponseEffect[]> {
-  const candidates = controlResponseEffects(intent, status, createdDateTime, endDeviceLfdi);
-  if (candidates.length === 0) return [];
-  const ids = candidates.map((effect) => effect.id);
-  const existing = store.loadResponseEffects
-    ? await store.loadResponseEffects(ids)
-    : await Promise.all(ids.map((id) => store.loadResponseEffect(id)));
-  return candidates.flatMap((effect, index) => {
-    if (existing[index]) return [];
-    return [effect];
+  return report(store, intent.internalEventId, status, time, device, false);
+}
+
+function report(store: SessionStore, id: string, status: CsipResponseStatus, time: number, device: string | undefined, save: boolean) {
+  return step(store, id, async order => {
+    if (!order) throw new CsipDiscoveryError(`unknown control outcome route: ${id}`);
+    const { intent, admissionState, finalStatusByLFDI: choices } = order;
+    const current = members(intent.assignedLFDIs);
+    if (device !== undefined && !current.has(device) && !order.removedLFDIs?.includes(device)) {
+      if (order.removedLFDIs && choices[device] !== undefined) return [];
+      if (order.removedLFDIs || (await store.loadResponseEffect(responseId(id, device, 6)))?.origin !== 'poll') {
+        throw new CsipDiscoveryError(`control ${intent.wireMrid} is not assigned to EndDevice ${device}`);
+      }
+    }
+    if (admissionState !== 'accepted' && admissionState !== 'uncertain') return [];
+    const finished = new Set(order.completedLFDIs);
+    const departing = new Set(order.pendingRemovalLFDIs);
+    const final = isFinalResponse(status);
+    const recipients = (device === undefined ? intent.assignedLFDIs : [device]).filter(d =>
+      !finished.has(d) && choices[d] !== null && (final || (current.has(d) && !departing.has(d) && order.lastStatus < 2 && choices[d] === undefined)));
+    if (!recipients.length) return [];
+    const candidates = controlResponseEffects({ ...intent, assignedLFDIs: recipients }, status, time);
+    const previous = await effectsFor(store, candidates.map(({ response: { endDeviceLFDI: d } }) =>
+      responseId(id, d, choices[d] ?? status)));
+    const queued = new Set(order.provisionalResponses?.map(e => e.id));
+    const effects = candidates.filter((effect, i) => !queued.has(effect.id)
+      && (!previous[i] || (final && previous[i]?.origin === 'poll' && !previous[i].attempted && !previous[i].sent)));
+    if (final) for (const effect of effects) effect.origin = 'host';
+    if (!save || (!final && !effects.length)) return effects;
+    if (final) {
+      for (const d of recipients) finished.add(d);
+      markCompleted(order, finished);
+      for (const effect of effects) choices[effect.response.endDeviceLFDI] = status;
+    }
+    if (admissionState === 'uncertain') {
+      order.provisionalResponses = [...(order.provisionalResponses ?? []), ...effects];
+      await store.completeControlAdmission(order, []);
+    } else await store.completeControlAdmission(order, effects);
+    return effects;
   });
 }
 
@@ -116,94 +115,118 @@ export interface LifecycleResponderOptions {
 }
 
 export class LifecycleResponder {
-  readonly #resources: ResourceClient;
-  readonly #store: SessionStore;
-  readonly #now: () => number;
+  #scannedAt = -1;
 
-  constructor(options: LifecycleResponderOptions) {
-    this.#resources = options.resources;
-    this.#store = options.store;
-    this.#now = options.now ?? (() => Math.floor(Date.now() / 1_000));
+  constructor(private readonly options: LifecycleResponderOptions) {}
+
+  async recordOutcome(id: string, outcome: LifecycleOutcome, device?: string): Promise<number> {
+    const time = this.options.now?.() ?? Math.floor(Date.now() / 1000);
+    return (await report(this.options.store, id, OUTCOME_STATUS[outcome], time, device, true)).length;
   }
 
-  async recordOutcome(
-    internalEventId: string,
-    outcome: LifecycleOutcome,
-    endDeviceLfdi?: string,
-  ): Promise<number> {
-    const control = await this.#store.loadControl(internalEventId);
-    if (!control) throw new CsipDiscoveryError(`unknown control outcome route: ${internalEventId}`);
-    return queueControlResponse(
-      this.#store,
-      control.intent,
-      OUTCOME_STATUS[outcome],
-      this.#now(),
-      endDeviceLfdi,
-    );
-  }
-
-  async flushResponses(): Promise<{ sent: number; failed: number }> {
-    let sent = 0;
-    let failed = 0;
-    const pending = await this.#store.listPendingResponses();
-    const controls = new Map<string, Awaited<ReturnType<SessionStore['loadControl']>>>();
-    for (const eventId of new Set(pending.map((effect) => effect.internalEventId))) {
-      controls.set(eventId, await this.#store.loadControl(eventId));
-    }
-    const blockedRoutes = new Set<string>();
-    pending.sort(compareResponseEffects);
+  async flushResponses() {
+    const { store, resources } = this.options;
+    let sent = 0, failed = 0;
+    // A discarded legacy 252 is invisible to the pending list. Use that scan for
+    // read-only preparation only if no writer overlapped it.
+    const state = domain(store);
+    const revision = state.tails.size ? -1 : state.writes;
+    const scanned = new Map<string, Order>();
+    // Keep only held identities between flushes. A lost write acknowledgement
+    // invalidates the scan, including for silent holds with no pending effect.
+    if (this.#scannedAt !== state.failures) await serial(store, 'scan\0', async () => {
+      if (this.#scannedAt === state.failures) return;
+      const failures = state.failures;
+      const prior = new Map(state.held);
+      for (const record of await store.listControls()) {
+        const id = record.internalEventId;
+        try {
+          const order = record.finalStatusByLFDI ? record as Order : await step(store, id, async current => current);
+          if (!order) continue;
+          scanned.set(id, order);
+          // Preserve holds committed while the inventory was being read.
+          if (prior.get(id) === state.held.get(id)) rememberHolds(store, order);
+        } catch { failed++; }
+      }
+      if (!failed) this.#scannedAt = failures;
+    });
+    const groups = new Map<string, StoredResponseEffect[]>();
+    const releases = new Map<string, () => void>();
+    const pending = await store.listPendingResponses().catch(error => {
+      state.failures++;
+      throw error;
+    });
     for (const effect of pending) {
-      const route = `${effect.internalEventId}\0${effect.response.endDeviceLFDI}`;
-      if (blockedRoutes.has(route)) continue;
-      const control = controls.get(effect.internalEventId);
-      const state = control ? controlAdmissionState(control) : undefined;
-      const disposition = responseDisposition(effect.response.status, state);
-      if (disposition === 'hold') {
-        blockedRoutes.add(route);
-        continue;
-      }
-      if (disposition === 'discard') {
-        await this.#store.saveResponseEffect({ ...effect, sent: true });
-        continue;
-      }
-      try {
-        await this.#resources.postControlResponse(effect.href, effect.response);
-        await this.#store.saveResponseEffect({ ...effect, sent: true });
-        sent += 1;
-      } catch {
-        failed += 1;
-        blockedRoutes.add(route);
-      }
+      const id = effect.internalEventId;
+      const key = id + '\0' + effect.response.endDeviceLFDI;
+      if (!releases.has(id)) releases.set(id, retain(store, id, revision === state.writes ? scanned.get(id) : undefined));
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(effect);
     }
-    return { sent, failed };
+    try {
+      await mapConcurrent([...groups], DEFAULT_WORK_CONCURRENCY, async ([key, group]) => {
+        await claim(store, key, async () => {
+          const id = group[0].internalEventId;
+          try {
+            for (;;) {
+              const effect = await step(store, id, order => prepare(store, order, group), !legacyWithdrawal(group));
+              if (!effect) break;
+              await resources.postControlResponse(effect.href, effect.response);
+              await serial(store, id, () => store.saveResponseEffect({ ...effect, sent: true }));
+              sent++;
+              if (isFinalResponse(effect.response.status)) break;
+            }
+          } catch { failed++; }
+        }, true);
+      });
+    } finally { for (const release of releases.values()) release(); }
+    const held = [];
+    for (const [internalEventId, devices] of state.held) {
+      for (const lFDI of devices) held.push({ internalEventId, lFDI });
+    }
+    return { sent, failed, ...(held.length ? { held } : {}) };
   }
 }
 
-type ResponseDisposition = 'send' | 'hold' | 'discard';
-
-function responseDisposition(
-  status: CsipResponseStatus,
-  state: ReturnType<typeof controlAdmissionState> | undefined,
-): ResponseDisposition {
-  if (state === undefined || state === 'pending' || state === 'uncertain') return 'hold';
-  if (status === 252) return state === 'terminal-rejected' ? 'send' : 'discard';
-  if (status === 6 || status === 7) {
-    return state === 'accepted' || state === 'withdrawn' ? 'send' : 'discard';
-  }
-  return state === 'accepted' ? 'send' : 'discard';
+function legacyWithdrawal(group: StoredResponseEffect[]) {
+  return group.some(e => !e.origin && [6, 7].includes(e.response.status));
 }
 
-function compareResponseEffects(left: StoredResponseEffect, right: StoredResponseEffect): number {
-  const leftRoute = `${left.internalEventId}\0${left.response.endDeviceLFDI}`;
-  const rightRoute = `${right.internalEventId}\0${right.response.endDeviceLFDI}`;
-  if (leftRoute !== rightRoute) return leftRoute.localeCompare(rightRoute);
-  const rank = (effect: StoredResponseEffect): number => {
-    if (effect.response.status === 1) return 0;
-    if (effect.response.status === 2) return 1;
-    return 2;
-  };
-  return rank(left) - rank(right)
-    || left.response.createdDateTime - right.response.createdDateTime
-    || left.response.status - right.response.status
-    || left.id.localeCompare(right.id);
+async function prepare(store: SessionStore, order: Order | undefined, group: StoredResponseEffect[]) {
+  if (!order) return;
+  const { intent, admissionState, internalEventId, finalStatusByLFDI: choices } = order;
+  const d = group[0].response.endDeviceLFDI;
+  const current = members(intent.assignedLFDIs).has(d);
+  if (current && (admissionState === 'pending' || admissionState === 'uncertain')) return;
+  if (choices[d] === undefined && current && admissionState === 'accepted'
+    && legacyWithdrawal(group)) {
+    await recover(store, order, [d], [6, 7]);
+    await saveHolds(store, order, current => store.saveControl(current));
+  }
+  const choice = choices[d];
+  if (choice === null) return;
+  const ids = new Set([responseId(internalEventId, d, 1), responseId(internalEventId, d, 2), ...group.map(e => e.id)]);
+  // Progress queued after the flush read its list still goes out before the final.
+  if (choice) for (const status of [5, 11, 12, choice] as const) ids.add(responseId(internalEventId, d, status));
+  const effects = await effectsFor(store, [...ids]);
+  const final = effects.find(e => e?.response.status === choice);
+  let progress: StoredResponseEffect | undefined;
+  for (const effect of effects) {
+    if (!effect || effect.sent || effect === final) continue;
+    if (isFinalResponse(effect.response.status)) {
+      if (!choice) continue;
+    } else if (admissionState === 'accepted' && (current || (order.removedLFDIs && members(order.removedLFDIs).has(d)))
+      && !final?.attempted && !final?.sent) {
+      progress ??= effect;
+      continue;
+    }
+    await store.saveResponseEffect({ ...effect, sent: true, discarded: true });
+  }
+  if (progress) return progress;
+  if (!final || final.sent || final.discarded) return;
+  if (!final.attempted) {
+    final.attempted = true;
+    await store.saveResponseEffect(final);
+  }
+  return final;
 }

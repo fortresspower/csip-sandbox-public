@@ -1,0 +1,12 @@
+{
+  "id": "csip-39bc9c2bfdc3f0b3765d2506fb34a3ac520c497af9487b3bf0a3efacb68b0417\u0000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\u0000252",
+  "internalEventId": "csip-39bc9c2bfdc3f0b3765d2506fb34a3ac520c497af9487b3bf0a3efacb68b0417",
+  "href": "/reply",
+  "response": {
+    "createdDateTime": 251,
+    "endDeviceLFDI": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "status": 252,
+    "subject": "shared"
+  },
+  "sent": true
+}

@@ -20,8 +20,10 @@
       this.connected = true;
       this.t = 0;
     }
-    setDischargeSetpoint(w) { this.setpointW = -Math.abs(w); }
-    setChargeSetpoint(w) { this.setpointW = Math.abs(w); }
+    setFixedPower(hundredths) {
+      const rate = hundredths < 0 ? this.fx.maxChargeRateW : this.fx.maxDischargeRateW;
+      this.setpointW = hundredths === 0 ? 0 : -hundredths * (rate ?? this.fx.nameplateW) / 10000;
+    }
     setMaxLimitW(w) { this.maxLimitW = Math.max(0, w); }
     setConnected(on) { this.connected = on; }
     currentPowerW() {
@@ -57,7 +59,7 @@
     if (c.opModConnect !== undefined) { sim.setConnected(c.opModConnect); applied.push(`connect=${c.opModConnect}`); }
     if (c.opModMaxLimW !== undefined) { sim.setMaxLimitW(c.opModMaxLimW); applied.push(`maxLimW=${c.opModMaxLimW}`); }
     if (c.opModFixedW !== undefined) {
-      if (c.opModFixedW < 0) sim.setDischargeSetpoint(c.opModFixedW); else sim.setChargeSetpoint(c.opModFixedW);
+      sim.setFixedPower(c.opModFixedW);
       applied.push(`fixedW=${c.opModFixedW}`);
     }
     return `${c.mRID}: ${applied.join(', ') || 'no-op'}`;

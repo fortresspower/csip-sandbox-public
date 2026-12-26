@@ -50,8 +50,9 @@ The toolkit will poll for up to 10 minute(s). No Fortress-specific admin
 endpoint is required — use whatever tooling you normally use.
 ```
 
-The control instruction names the exact `mRID`, start time, duration, watts, and response
-settings to publish. Adjust the wait with `--wait-minutes N`.
+The control instruction names the exact `mRID`, start time, duration, signed power percentage (in hundredths), and response
+settings to publish. Negative values use the maximum charge rate. Positive values use
+maximum power or the maximum discharge rate. Adjust the wait with `--wait-minutes N`.
 
 If nobody acts before the deadline, the check is recorded as `manual` with the action still to
 take — not as a failure of your server, and not as a silent pass. Re-run once the action is
