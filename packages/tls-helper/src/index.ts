@@ -235,7 +235,7 @@ export function createCsipTransport(options: NativeOptions): NativeTransport {
         until = failures = 0;
         const { status, headers: received, body: result } = response;
         if (status < 300 || status >= 400 || status === 304) return response;
-        if (method !== 'GET' || ![301, 302].includes(status) || !received.location) {
+        if (opts.noRedirect || method !== 'GET' || ![301, 302].includes(status) || !received.location) {
           throw new CsipProtocolError('Redirect refused', status, result, received['content-type']);
         }
         url = checkedUrl(received.location, url);

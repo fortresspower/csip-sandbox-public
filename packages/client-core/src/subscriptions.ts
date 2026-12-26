@@ -1,0 +1,77 @@
+import { subscriptionData as readOffers, sfdiFromLfdi as sfdi, parseSubscriptions, serializeSubscription } from '@fortress-csip/protocol';
+import { CsipProtocolError, type CsipTransport } from './types.js';
+import { withRequestDeadline } from './request-deadline.js';
+
+export interface SubscriptionRequest { resource: string; limit: number; callback: string }
+export interface SubscriptionMember extends SubscriptionRequest { location: string; incompatible?: boolean }
+
+function check(ok: unknown): asserts ok {
+  if (!ok) throw new CsipProtocolError('Invalid subscription data');
+}
+
+export function subscriptionUrl(value: string, base: string): URL {
+  check(value && !/[\\\s#]|^\/\/|%(?![\da-f]{2})|%(?:25|2f|5c|2e)|(?:^|\/)\.{1,2}(?:[/?]|$)/i.test(value));
+  const url = new URL(value, base);
+  check(url.protocol === 'https:' && url.origin === new URL(base).origin && !url.username && !url.password);
+  return url;
+}
+
+export class SubscriptionClient {
+  readonly endpoint: string;
+  constructor(private transport: Pick<CsipTransport, 'request' | 'origin'>, href: string, private signal?: AbortSignal) {
+    this.endpoint = subscriptionUrl(href, transport.origin).href.replace(/\/$/, '');
+    check(!this.endpoint.includes('?') && this.endpoint !== transport.origin);
+  }
+
+  private member(value: string) {
+    const uri = subscriptionUrl(value, this.endpoint);
+    check(uri.href.startsWith(this.endpoint + '/') && uri.pathname.at(-1) !== '/');
+    return uri.href;
+  }
+
+  private async send(method: 'GET' | 'POST' | 'DELETE', href: string, body?: string) {
+    const res = await withRequestDeadline(method, href, 3000, signal =>
+      this.transport.request(method, href, { signal, noRedirect: true, body }), this.signal);
+    if (!(method === 'GET' ? res.status === 200 : method === 'POST' ? [201, 204].includes(res.status) : res.status === 204))
+      throw new CsipProtocolError('Subscription request failed', res.status);
+    return res;
+  }
+
+  async list(): Promise<SubscriptionMember[]> {
+    const members = new Map<string, SubscriptionMember>();
+    let all: number | undefined;
+    do {
+      const res = await this.send('GET', this.endpoint + '?s=' + members.size + '&l=255');
+      const page = parseSubscriptions(res.body);
+      all ??= page.all;
+      check(subscriptionUrl(page.href, this.endpoint).href.split('?')[0] === this.endpoint);
+      check(Number.isInteger(all) && all >= 0 && all <= 65535 && page.all === all && page.results === page.items.length
+        && page.results <= 255 && (page.results || !all));
+      for (const { href, resource, callback, limit, encoding, level, conditional } of page.items) {
+        const location = this.member(href);
+        check(!members.has(location) && Number.isInteger(limit) && limit >= 0 && limit <= 65535);
+        members.set(location, { location, resource, callback, limit,
+          ...(encoding !== 0 || level !== '+S1' || conditional ? { incompatible: true } : {}) });
+      }
+      check(members.size <= all);
+    } while (members.size < all);
+    return [...members.values()];
+  }
+
+  async post({ resource, limit, callback }: SubscriptionRequest) {
+    check(resource.startsWith('/') && !subscriptionUrl(resource, this.endpoint).search);
+    check(Number.isInteger(limit) && limit >= 0 && limit <= 65535 && /^https:\/\//i.test(callback));
+    subscriptionUrl(callback, callback);
+    const res = await this.send('POST', this.endpoint, serializeSubscription(resource, limit, callback));
+    const locations = Object.entries(res.headers).filter(([key]) => key.toLowerCase() === 'location');
+    try {
+      check(locations.length === 1);
+      return this.member(locations[0][1]);
+    } catch { throw new CsipProtocolError('Unsafe subscription Location', res.status); }
+  }
+
+  async remove(location: string) { await this.send('DELETE', this.member(location)); }
+}
+
+export const subscriptionData = (xml: string) => readOffers(xml);
+export const subscriptionSfdi = (lfdi: string) => String(sfdi(lfdi));

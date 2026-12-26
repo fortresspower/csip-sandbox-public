@@ -39,6 +39,7 @@ export interface CsipResponse {
 }
 
 export interface CsipRequestOptions {
+  noRedirect?: boolean;
   signal?: AbortSignal;
   body?: string;
   headers?: Readonly<Record<string, string>>;

@@ -911,3 +911,32 @@ export function parseMirrorMeterReadingList(
     ...(metadata.nextHref !== undefined ? { nextHref: metadata.nextHref } : {}),
   };
 }
+
+/** Optional discovery data, independent of the control and enrollment models. */
+export function subscriptionData(xml: string) {
+  const document = parseDocument(xml, {});
+  const name = Object.keys(document).find(key => !key.startsWith('?'))!;
+  const root = documentRoot(document, name);
+  const describe = (node: RawRecord, type: string) => ({
+    type, href: resourceHref(node), marked: ['1', '3'].includes(resourceAttribute(node, 'subscribable') ?? ''),
+    all: optionalNumber(node, '@_all'), lfdi: optionalString(node, 'lFDI')?.toLowerCase(),
+    sfdi: optionalString(node, 'sFDI'), list: linkHref(node, 'SubscriptionListLink'),
+  });
+  const item = name.slice(0, -4);
+  return [describe(root, name), ...(/^(EndDevice|FunctionSetAssignments|DERProgram)List$/.test(name)
+    ? listItems(root, item).map(node => describe(node, item)) : [])];
+}
+
+export function parseSubscriptions(xml: string) {
+  const root = parseRoot(xml, 'SubscriptionList');
+  const items = listItems(root, 'Subscription').map(node => ({
+    href: requiredString(node, '@_href'), resource: requiredString(node, 'subscribedResource'),
+    callback: requiredString(node, 'notificationURI'), limit: requiredNumber(node, 'limit'),
+    encoding: requiredNumber(node, 'encoding'), level: requiredString(node, 'level'), conditional: node.Condition !== undefined,
+  }));
+  return { href: requiredString(root, '@_href'), all: requiredNumber(root, '@_all'), results: requiredNumber(root, '@_results'), items };
+}
+
+export function serializeSubscription(resource: string, limit: number, callback: string) {
+  return xmlDocument('Subscription', { subscribedResource: resource, encoding: 0, level: '+S1', limit, notificationURI: callback });
+}

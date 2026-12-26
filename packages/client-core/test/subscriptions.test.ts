@@ -1,0 +1,63 @@
+import { expect, it, vi } from 'vitest';
+import { SubscriptionClient, subscriptionData, type CsipTransport, ResourceClient, MemorySessionStore } from '../src/index.js';
+
+const origin = 'https://grid.invalid';
+const ns = 'xmlns="urn:ieee:std:2030.5:ns"';
+const proposed = { resource: '/devices', callback: 'https://client.invalid/notice?a=b&x=y', limit: 0 };
+const page = (id: number) => `<SubscriptionList ${ns} href="/s" results="1" all="2"><Subscription href="/s/${id}">
+<subscribedResource>/devices</subscribedResource><encoding>0</encoding><level>+S1</level><limit>0</limit>
+<notificationURI>https://client.invalid/notice?a=b&amp;x=y</notificationURI></Subscription></SubscriptionList>`;
+function fixture() {
+  const request = vi.fn(async () => ({ status: 200, body: page(1), headers: {} }));
+  return { request, client: () => new SubscriptionClient({ origin, request } as unknown as CsipTransport, '/s') };
+}
+it('observes actual inventory on both 200 and cached 304', async () => {
+  const body = `<EndDeviceList ${ns} href="/devices" all="1" results="1" subscribable="3"><EndDevice href="/d" subscribable="2">
+  <lFDI>${'1'.repeat(40)}</lFDI><sFDI>12</sFDI><SubscriptionListLink href="/s"/></EndDevice></EndDeviceList>`;
+  const request = vi.fn().mockResolvedValueOnce({status:200,body,headers:{etag:'e'}}).mockResolvedValueOnce({status:304,headers:{}});
+  const onRead = vi.fn();
+  const reader = new ResourceClient({transport: {origin,request} as unknown as CsipTransport, store:new MemorySessionStore(),onRead});
+  await reader.endDevices('/devices');
+  await reader.endDevices('/devices');
+  expect(onRead.mock.calls).toEqual([[origin+'/devices?l=500',body],[origin+'/devices?l=500',body]]);
+  expect(subscriptionData(body)).toMatchObject([{type:'EndDeviceList',marked:true,all:1},{type:'EndDevice',marked:false,list:'/s',sfdi:'12'}]);
+});
+it('walks the complete collection with redirects disabled', async () => {
+  const {request,client} = fixture();
+  request.mockResolvedValueOnce({status:200, body:page(1),headers:{}}).mockResolvedValueOnce({status:200,body:page(2),headers:{}});
+  expect(await client().list()).toEqual([1,2].map(i=>({...proposed,location:origin+'/s/'+i})));
+  expect(request).toHaveBeenLastCalledWith('GET',origin+'/s?s=1&l=255',expect.objectContaining({noRedirect:true}));
+});
+it('never returns a partial, duplicate or malformed collection', async () => {
+  const {request,client} = fixture();
+  await expect(client().list()).rejects.toThrow();
+  for (const body of [page(2).replace('all="2"', 'all="3"'),page(2).replace('results="1"', 'results="0"'), '<bad',
+    page(2).replace('/s/2','https://away.invalid/s/2'), page(2).replace('<limit>0','<limit>-1')]) {
+    request.mockResolvedValueOnce({status:200,body:page(1),headers:{}}).mockResolvedValueOnce({status:200,body,headers:{}});
+    await expect(client().list()).rejects.toThrow();
+  }
+});
+it('POSTs escaped schema children in order and deletes only a member', async () => {
+  const {request,client} = fixture();
+  for (const status of [201,204]) {
+    request.mockResolvedValueOnce({status,body:'',headers:{location:'/s/1'}});
+    expect(await client().post(proposed)).toBe(origin+'/s/1');
+    expect(request).toHaveBeenLastCalledWith('POST',origin+'/s',expect.objectContaining({noRedirect:true,
+      body:expect.stringMatching(/<subscribedResource>\/devices<[^]*<encoding>0<[^]*<level>\+S1<[^]*<limit>0<[^]*a=b&amp;x=y/)}));
+  }
+  request.mockResolvedValueOnce({status:204,body:'',headers:{}});
+  await client().remove(origin+'/s/1');
+  expect(request).toHaveBeenLastCalledWith('DELETE',origin+'/s/1',expect.objectContaining({noRedirect:true}));
+  await expect(client().remove('/else')).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(3);
+});
+it('refuses redirect, missing, deceptive, foreign and out-of-collection Locations', async () => {
+  const {request,client} = fixture();
+  for (const location of ['', '//grid.invalid/s/x','https://away.invalid/s/x','http://grid.invalid/s/x','/s/../x','/s/%2E%2e/x',
+    '/s/x#x','https://a@grid.invalid/s/x','/sibling/1','/s/1%2f2','/s/1\\2']) {
+    request.mockResolvedValueOnce({status:201,body:'',headers:{location}});
+    await expect(client().post(proposed)).rejects.toThrow();
+  }
+  request.mockResolvedValueOnce({status:302,body:'',headers:{location:'/s/1'}});
+  await expect(client().post(proposed)).rejects.toMatchObject({status:302});
+});

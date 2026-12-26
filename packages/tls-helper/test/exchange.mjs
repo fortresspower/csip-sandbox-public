@@ -120,6 +120,8 @@ for (const status of [301, 302]) test(status + ' redirects, method, origin, loop
   assert.equal(checks, 4);
   await x.exchange('GET', '/relative/from');
   assert.equal(checks, 6);
+  await assert.rejects(x.request('GET', '/1', { noRedirect: true }), { name: 'CsipProtocolError', status });
+  assert.equal(checks, 7);
   for (const [path, count] of [['/cross', 1], ['/loop', 1], ['/4', 4]]) {
     const n = checks;
     await assert.rejects(x.get(path), { name: 'CsipProtocolError' });
