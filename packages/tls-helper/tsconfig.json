@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "outDir": "dist", "rootDir": "src", "stripInternal": true },
+  "references": [{ "path": "../client-core" }],
+  "include": ["src"]
+}

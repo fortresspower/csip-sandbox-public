@@ -64,6 +64,8 @@ export type CsipErrorKind =
   | 'server';
 
 export class CsipError extends Error {
+  /** Whether the failed request may have been sent. Set by the transport of the TLS helper only. */
+  declare sent?: boolean;
   constructor(
     message: string,
     readonly kind: CsipErrorKind,

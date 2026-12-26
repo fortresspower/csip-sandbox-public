@@ -19,10 +19,10 @@ The bundle contains exactly three output files under the ignored `release/` dire
 
 The tarball contains compiled client-core JavaScript and declarations. Its protocol runtime
 is compiled from the pinned protocol package, bundled with its runtime dependencies into
-`vendor/protocol.js`, and reachable only from the package's internal code. The public export
-map exposes only `@fortress-csip/client-core`; it does not expose protocol parsers,
-serializers, constants, workspace paths, or `src` files. Public declarations use
-client-core-owned `Csip*` types.
+`vendor/protocol.js`, and reachable only from the package's internal code. The package root
+keeps its Node transport. The optional [TLS helper](tls-helper.md) has a separate
+`./tls-helper` export and matching build inputs in `native/`. Protocol parsers,
+serializers, constants and workspace paths stay private.
 
 The generated package has no runtime registry dependencies. Its smoke test installs with an
 empty npm cache and `--offline`, imports the ESM and CommonJS APIs, derives a device LFDI, rejects leaked
@@ -44,7 +44,7 @@ npm run release:bundle
    release output;
 2. regenerates the protocol catalog and fails if generated source was not committed;
 3. force-builds all TypeScript projects so stale incremental metadata cannot hide drift;
-4. stages only compiled output and release metadata;
+4. stages compiled output, native build inputs and release metadata,
 5. bundles the exact compiled protocol runtime and records every protocol input hash;
 6. runs `npm pack`, writes the manifest and checksum, verifies the extracted inventory; and
 7. installs and exercises the package offline in empty JavaScript and TypeScript fixtures.

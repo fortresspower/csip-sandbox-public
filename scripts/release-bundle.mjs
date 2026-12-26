@@ -110,6 +110,20 @@ async function copyCompiledCore(stage) {
   if (rewrites === 0) throw new Error('compiled client core did not contain the expected protocol runtime import');
 }
 
+async function copyHelper(stage) {
+  const helper = join(ROOT, 'packages/tls-helper');
+  const destination = join(stage, 'dist/tls-helper');
+  await cp(join(helper, 'dist'), destination, { recursive: true });
+  await mkdir(join(stage, 'native'));
+  for (const file of ['Dockerfile', 'helper.c', 'restrict.inc', 'suites.h', 'verify.inc']) {
+    await copyFile(join(helper, 'native', file), join(stage, 'native', file));
+  }
+  for (const path of await walkFiles(destination)) {
+    const source = await readFile(path, 'utf8');
+    await writeFile(path, source.replaceAll('../../client-core/src/', '../'));
+  }
+}
+
 async function bundleProtocol(stage) {
   const output = join(stage, 'vendor/protocol.js');
   await mkdir(dirname(output), { recursive: true });
@@ -215,6 +229,7 @@ export async function buildReleaseBundle({
     const packed = join(temporary, 'packed');
     await mkdir(stage, { recursive: true });
     await copyCompiledCore(stage);
+    await copyHelper(stage);
     const protocol = await bundleProtocol(stage);
     await bundleCommonJsCore(stage);
     const protocolSourceFiles = await fileInventory(PROTOCOL_DIST);
@@ -228,6 +243,10 @@ export async function buildReleaseBundle({
       module: './dist/index.js',
       types: './dist/index.d.ts',
       exports: {
+        './tls-helper': {
+          types: './dist/tls-helper/index.d.ts',
+          default: './dist/tls-helper/index.js',
+        },
         '.': {
           types: './dist/index.d.ts',
           import: './dist/index.js',
@@ -236,7 +255,7 @@ export async function buildReleaseBundle({
       },
       engines: { node: '>=22.12.0' },
       sideEffects: false,
-      files: ['dist', 'dist-cjs', 'vendor', 'BUILD-METADATA.json', 'README.md'],
+      files: ['dist', 'dist-cjs', 'native', 'vendor', 'BUILD-METADATA.json', 'README.md'],
     };
     const buildMetadata = {
       schemaVersion: SCHEMA_VERSION,
@@ -257,7 +276,7 @@ export async function buildReleaseBundle({
       '# @fortress-csip/client-core',
       '',
       'Pinned Fortress IEEE 2030.5 client core. The protocol runtime is private and bundled.',
-      'Import only from `@fortress-csip/client-core`.',
+      'The package root uses the Node transport. The optional `./tls-helper` entry requires the matching Node 24 Alpine native build in `native/`.',
       '',
     ].join('\n'));
     await assertReleaseSurface(stage);
@@ -344,6 +363,8 @@ export async function smokeInstallRelease(outputDir = DEFAULT_OUTPUT) {
     const modulePath = '@fortress-csip/client-core';
     const smoke = [
       `const core = await import('${modulePath}');`,
+      `const helper = await import('${modulePath}/tls-helper');`,
+      `if (typeof helper.createCsipTransport !== 'function' || helper.csipHelperStatus().state !== 'stopped') process.exit(5);`,
       `if (typeof core.deviceLfdi !== 'function' || typeof core.ResourceClient !== 'function') process.exit(2);`,
       `if (Object.keys(core).some((key) => /^(parse|serialize)|^Uom$/.test(key))) process.exit(3);`,
       `if (!/^[0-9a-f]{40}$/.test(core.deviceLfdi('partner', 'site'))) process.exit(4);`,
@@ -358,12 +379,14 @@ export async function smokeInstallRelease(outputDir = DEFAULT_OUTPUT) {
     await writeFile(join(temporary, 'consumer.ts'), [
       `import { deviceLfdi, type CsipDerControlBase, type CsipTlsMaterial, type CsipConnectionServerTrust, type CsipTransportOptions } from '${modulePath}';`,
       `const control: CsipDerControlBase = { opModFixedW: -500 };`,
+      `import { createCsipTransport } from '${modulePath}/tls-helper';`,
       `const tls: CsipTlsMaterial = { certificate: new Uint8Array([1]), privateKey: new Uint8Array([1]) };`,
       `const value: string = deviceLfdi('partner', 'site');`,
       `const serverTrust: CsipConnectionServerTrust = { origin: 'https://partner.example', kind: 'connection-ca' };`,
       `const options: CsipTransportOptions = { baseUrl: serverTrust.origin, environment: 'deployed', serverTrust,`,
       `  tls: { ...tls, certificateAuthorities: [new Uint8Array([1])] } };`,
-      `void control; void tls; void value; void options;`,
+      `const native: import('${modulePath}').CsipTransport = createCsipTransport(options);`,
+      `void control; void tls; void value; void native;`,
       '',
     ].join('\n'));
     await writeFile(join(temporary, 'tsconfig.json'), stableJson({
