@@ -1,7 +1,7 @@
 import { claim, domain, latestControlEnd, members, retain, serial, step } from './control-state.js';
 import { ControlPoller, type ControlIntent, type ControlLifecycleUpdate } from './controls.js';
 import { controlResponseEffects, LifecycleResponder, type LifecycleOutcome } from './lifecycle.js';
-import { lifecycleEffects, settle } from './poll-responses.js';
+import { settle } from './poll-responses.js';
 import type { ResourceClient } from './resource-client.js';
 import type { AssignmentSnapshot, SessionStore } from './session-store.js';
 
@@ -20,6 +20,11 @@ export interface ControlSink {
    * dispatch for the remaining known recipients.
    */
   reconcile(intent: ControlIntent): Promise<ControlReconciliationResult>;
+  /**
+   * Acknowledge one departure decision for the listed devices together. Throwing
+   * retries the whole call, omitting devices that finished before redelivery.
+   * Apply repeated updates idempotently.
+   */
   updateLifecycle(update: ControlLifecycleUpdate): Promise<void>;
 }
 
@@ -76,25 +81,16 @@ export class CsipSession {
     }
 
     let failedLifecycleUpdates = 0;
-    const updates = new Map<string, ControlLifecycleUpdate>();
+    const updates: ControlLifecycleUpdate[] = [];
     const releases = new Map<string, () => void>();
-    const pending = new Map((await store.listPendingLifecycleEffects()).map(effect => [effect.id, effect]));
-    for (const effect of pending.values()) {
-      const { internalEventId: id, kind } = effect.update;
+    for (const effect of await store.listPendingLifecycleEffects()) {
+      const { internalEventId: id } = effect.update;
       if (effect.update.connectionId !== connectionId) continue;
       if (!releases.has(id)) releases.set(id, retain(store, id));
       try {
         await claim(store, 'update\0' + effect.id, async () => {
           const update = await step(store, id, async order => {
             if (!order || (await store.loadLifecycleEffect(effect.id))?.sent) return;
-            if (effect.update.assignedLFDIs.length > 1) {
-              // Split older group effects before acknowledging them. Insertion is idempotent.
-              const children = lifecycleEffects(effect.update);
-              await store.completeControlAdmission(order, [], children);
-              for (const child of children) pending.set(child.id, child);
-              await store.saveLifecycleEffect({ ...effect, sent: true });
-              return;
-            }
             const finished = order.completedLFDIs;
             if (!finished) return effect.update;
             const assignedLFDIs = effect.update.assignedLFDIs.filter(d => !members(finished).has(d));
@@ -102,10 +98,7 @@ export class CsipSession {
           });
           if (!update) return;
           if (update.assignedLFDIs.length) {
-            const key = id + kind;
-            const group = updates.get(key) ?? { ...update, assignedLFDIs: [] };
-            group.assignedLFDIs.push(...update.assignedLFDIs);
-            updates.set(key, group);
+            updates.push(update);
             await sink.updateLifecycle(update);
           }
           await serial(store, id, () => store.saveLifecycleEffect({ ...effect, sent: true }));
@@ -114,7 +107,7 @@ export class CsipSession {
     }
     for (const release of releases.values()) release();
     const responses = await this.flushResponses();
-    return { ...polled, delivered, lifecycleUpdates: [...updates.values()], failedDeliveries, failedLifecycleUpdates, responses };
+    return { ...polled, delivered, lifecycleUpdates: updates, failedDeliveries, failedLifecycleUpdates, responses };
   }
 
   async #admit(id: string): Promise<ControlIntent | undefined> {

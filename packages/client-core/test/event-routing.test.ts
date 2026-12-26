@@ -512,3 +512,23 @@ it('still settles the host after an unmarked sent final without queuing another 
   await session().runOnce(empty);
   expect(update).toHaveBeenCalledTimes(1);
 });
+
+it.each(['', '<randomizeStart>20</randomizeStart>', '<randomizeDuration>30</randomizeDuration>'])(
+  'writes the 0.7.1 fingerprint and still detects a change to the random limits %s', async limits => {
+    const { session, store, serve } = setup();
+    serve('/first', event('shared', 100, 0, limits));
+    await session().runOnce(first);
+    expect((await store.listControls())[0].materialFingerprint).toBe(legacy.materialFingerprint);
+    const changed = { valid: true, devices: [{ lFDI: a, programs: [route('/first', 9)] }] };
+    expect((await session().runOnce(changed)).rejectedControlMrids).toBeUndefined();
+    serve('/first', event('shared', 100, 0, limits ? '' : '<randomizeStart>10</randomizeStart>'));
+    expect((await session().runOnce(changed)).rejectedControlMrids).toEqual(['shared']);
+  },
+);
+
+it('retains the program priority when a cancelled event first appears without recipients', async () => {
+  const { poller, store, serve } = setup();
+  serve('/first', event('shared', 100, 2));
+  await poller.poll({ valid: true, devices: [{ ...first.devices[0], eligible: false }] });
+  expect(await store.listControls()).toMatchObject([{ intent: { assignedLFDIs: [], programPrimacy: 5 } }]);
+});

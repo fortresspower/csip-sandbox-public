@@ -1,13 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { ControlLifecycleUpdate } from './controls.js';
 import { recover, saveHolds, type Order } from './control-state.js';
 import { controlResponseEffects } from './lifecycle.js';
 import type { SessionStore, StoredLifecycleEffect, StoredResponseEffect } from './session-store.js';
-
-export function lifecycleEffects(update: ControlLifecycleUpdate): StoredLifecycleEffect[] {
-  return update.assignedLFDIs.map(id => ({
-    id: update.internalEventId + '\0' + id, update: { ...update, assignedLFDIs: [id] }, sent: false,
-  }));
-}
 
 /** Resolve departures against the current admission, including earlier partial losses. */
 export async function settle(store: SessionStore, order: Order, now: number, responses: StoredResponseEffect[] = []) {
@@ -29,7 +24,8 @@ export async function settle(store: SessionStore, order: Order, now: number, res
           assignedLFDIs, kind: status === 6 ? 'cancelled' : 'superseded',
         };
         updates.push(update);
-        for (const effect of lifecycleEffects(update)) effects.push(effect);
+        const decision = createHash('sha256').update(JSON.stringify(assignedLFDIs)).digest('hex');
+        effects.push({ id: [internalEventId, update.kind, decision].join('\0'), update, sent: false });
       }
       const unanswered = assignedLFDIs.filter(id => choices[id] === undefined);
       for (const effect of controlResponseEffects({ ...intent, assignedLFDIs: unanswered }, status, now)) {

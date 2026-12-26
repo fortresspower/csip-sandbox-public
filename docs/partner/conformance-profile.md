@@ -75,14 +75,14 @@ Poll and session results include these devices and those with unreadable event l
 `unresolvedLFDIs`. A failed read does not imply assignment removal. An explicit cancellation
 or supersession still applies to every recipient of the event.
 
-New events use readable recipients immediately. The group is fixed at first selection.
-A device that recovers on the next poll cannot join that event. A pending dispatch
-keeps the recipients selected before a failed read. A first terminal observation
+New events use eligible devices assigned to the program whose event list was
+read. Failure of another program’s list does not exclude a device. If the
+assignment itself cannot be read, the last known program membership applies.
+A device with no known membership stays out. Only registered, execution-eligible
+devices can join. The group is fixed at first selection and a pending dispatch
+keeps those recipients across failed reads. A first terminal observation
 prevents a later start, including when all recipients were unreadable.
 
-The partner owns assignments. Only EndDevices whose discovered FunctionSetAssignments link to a
-DERProgram are targets for that program. Fortress intersects those LFDIs with its registered,
-execution-eligible devices and dispatches nobody on a missing, empty, stale, or ambiguous result.
 Removing an active assignment cancels the order only for the device that left.
 
 ## Initial control profile

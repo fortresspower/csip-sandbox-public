@@ -65,7 +65,7 @@ it('matches a 0.7.1 fingerprint after a priority change and still checks materia
   });
   expect(transport.requests.every(request => request.method === 'GET')).toBe(true);
   expect(await store.listPendingResponses()).toEqual([]);
-  expect(record.materialFingerprint).not.toBe(legacy);
+  expect(record.materialFingerprint).toBe(legacy);
   await store.saveControl({ ...record, materialFingerprint: 'invalid' });
   expect((await poller.poll(snapshot)).rejectedControlMrids).toEqual([wireMrid]);
 });
@@ -100,12 +100,12 @@ it.each(['/f/a', '/p/shared', '/e/shared'])('isolates failures at %s across roun
   expect(await round()).toMatchObject({ intents: [], lifecycleUpdates: [] });
 });
 
-it('freezes the readable group on the first observation of a future event', async () => {
+it('freezes the last known group on the first observation of a future event', async () => {
   const { discover, round, bodies } = setup(() => 100);
   await discover();
   const good = bodies.get('/f/a')!;
   bodies.delete('/f/a');
-  expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([[b], [c]]);
+  expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([[b, a], [c]]);
   bodies.set('/f/a', good);
   expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([]);
 });
@@ -256,7 +256,7 @@ it.each(['/f/a', '/p/extra', '/e/extra'])('never delays new events during ten fa
     expect(result.unresolvedLFDIs).toEqual([a]);
     const expected = ['event' + n];
     expect(result.intents.map(i => i.wireMrid)).toEqual(expected);
-    for (const intent of result.intents) expect(intent.assignedLFDIs).toEqual([b]);
+    for (const intent of result.intents) expect(intent.assignedLFDIs.sort()).toEqual([a, b]);
   }
   now = 250;
   bodies.set(path, good);
@@ -271,7 +271,7 @@ it.each([
   await discover();
   bodies.delete('/f/a');
   bodies.set('/e/shared', () => controlXml({ mRID: 'shared', fixedW: 100, pollRate }));
-  expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([[b]]);
+  expect((await round()).intents.map(i => i.assignedLFDIs.sort())).toEqual([[a, b]]);
 });
 
 it('delivers a previously stored pending intent despite a failed assignment read', async () => {
@@ -315,7 +315,7 @@ it('does not retarget an event when different devices fail in successive rounds'
   await discover();
   const good = bodies.get('/f/a')!;
   bodies.delete('/f/a');
-  expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([[b]]);
+  expect((await round()).intents.map(i => i.assignedLFDIs.sort())).toEqual([[a, b]]);
   bodies.set('/f/a', good);
   bodies.delete('/f/b');
   expect((await round()).intents).toEqual([]);
@@ -350,7 +350,7 @@ it('remembers program membership across invalid rounds without exposing stale de
   bodies.set('/devices', inventory);
   const assignments = bodies.get('/f/a')!;
   bodies.delete('/f/a');
-  expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([[b]]);
+  expect((await round()).intents.map(i => i.assignedLFDIs.sort())).toEqual([[a, b]]);
   expect((await store.loadAssignmentSnapshot())?.devices[0].lastProgramMrids).toEqual(['shared']);
   bodies.set('/f/a', assignments);
   expect((await round()).intents.map(i => i.assignedLFDIs)).toEqual([]);

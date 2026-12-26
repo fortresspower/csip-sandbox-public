@@ -24,7 +24,7 @@ export async function effectsFor(store: SessionStore, ids: string[]) {
  * New → pending (frozen recipients), or withdrawn on terminal status or expiry.
  * Pending → uncertain before dispatch. Unknown result → reconcile that exact intent.
  * Uncertain → accepted + receipt, rejected + 252, or pending survivors after non-admission.
- * Departure → 6/7 and, if accepted, one lifecycle update per unfinished recipient.
+ * Departure → 6/7 and, if accepted, one lifecycle update for the unfinished group.
  * During uncertainty retain departures and provisional reports until the result.
  * Host final → completed, replacing only an unattempted choice. Lifecycle ack closes only its update.
  * Wire → chosen → attempted → sent. After attempt retry only the same effect.
@@ -35,6 +35,7 @@ const domains = new WeakMap<SessionStore, {
   tails: Map<string, Promise<unknown>>;
   rounds: Map<string, { canAdmit: (id: string) => boolean; rejected: Set<string> }>;
   claims: Set<string>;
+  posted: Set<string>;
   held: Map<string, string[]>;
   failures: number;
   writes: number;
@@ -45,7 +46,7 @@ const domains = new WeakMap<SessionStore, {
 
 export function domain(store: SessionStore) {
   if (!domains.has(store)) domains.set(store, {
-    tails: new Map(), rounds: new Map(), claims: new Set(), views: new Map(),
+    tails: new Map(), rounds: new Map(), claims: new Set(), posted: new Set(), views: new Map(),
     held: new Map(), failures: 0, writes: 0, slots: DEFAULT_WORK_CONCURRENCY, waiting: [],
   });
   return domains.get(store)!;

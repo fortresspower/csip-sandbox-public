@@ -58,6 +58,8 @@ export type ControlAdmissionState =
 export interface StoredControl {
   internalEventId: string;
   materialFingerprint: string;
+  /** Older records did not retain the random limits, even when present. */
+  randomizationKnown?: true;
   lastStatus: number;
   intent: ControlIntent;
   admissionState: ControlAdmissionState;

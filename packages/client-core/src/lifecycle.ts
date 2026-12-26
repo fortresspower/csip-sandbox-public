@@ -152,10 +152,17 @@ export class LifecycleResponder {
     });
     const groups = new Map<string, StoredResponseEffect[]>();
     const releases = new Map<string, () => void>();
+    const unconfirmed = new Set(state.posted);
     const pending = await store.listPendingResponses().catch(error => {
       state.failures++;
       throw error;
     });
+    // A save may have committed before throwing. Forget only older acknowledgements
+    // absent from this scan, never posts that raced the read.
+    if (unconfirmed.size) {
+      for (const effect of pending) unconfirmed.delete(effect.id);
+      for (const id of unconfirmed) state.posted.delete(id);
+    }
     for (const effect of pending) {
       const id = effect.internalEventId;
       const key = id + '\0' + effect.response.endDeviceLFDI;
@@ -171,8 +178,12 @@ export class LifecycleResponder {
             for (;;) {
               const effect = await step(store, id, order => prepare(store, order, group), !legacyWithdrawal(group));
               if (!effect) break;
-              await resources.postControlResponse(effect.href, effect.response);
+              if (!state.posted.has(effect.id)) {
+                await resources.postControlResponse(effect.href, effect.response);
+                state.posted.add(effect.id);
+              }
               await serial(store, id, () => store.saveResponseEffect({ ...effect, sent: true }));
+              state.posted.delete(effect.id);
               sent++;
               if (isFinalResponse(effect.response.status)) break;
             }

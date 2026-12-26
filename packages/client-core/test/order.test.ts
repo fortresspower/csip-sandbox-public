@@ -173,8 +173,8 @@ it('reopens a discarded accepted 0.7.1 rejection only once', async () => {
   expect(statuses()).toEqual([252]);
 });
 
-it('retries the attempted payload after losing the acknowledgement', async () => {
-  const { session, poller, store, posts, statuses } = fixture();
+it('retries only storage after a successful post', async () => {
+  const { session, poller, store, statuses } = fixture();
   const { delivered: [intent] } = await session().runOnce(fleet(a));
   await poller.poll(fleet());
   const save = store.saveResponseEffect.bind(store);
@@ -186,8 +186,8 @@ it('retries the attempted payload after losing the acknowledgement', async () =>
   expect((await session().flushResponses()).failed).toBe(1);
   await session().recordOutcome(intent.internalEventId, 'completed', a);
   await session().flushResponses();
-  expect(statuses()).toEqual([6, 6]);
-  expect(posts.mock.calls[1]).toEqual(posts.mock.calls[0]);
+  expect(statuses()).toEqual([6]);
+  expect(await store.listPendingResponses()).toEqual([]);
 });
 
 it('only reconciles an expired fixed power dispatch', async () => {
@@ -305,14 +305,14 @@ it('does not accept execution reports for pending or withdrawn recipients', asyn
   expect(statuses()).toEqual([6]);
 });
 
-it('isolates lifecycle acknowledgements and retries only the failed recipient', async () => {
+it('retries a failed lifecycle callback as one group', async () => {
   const { session, sink, store } = fixture();
   await session().runOnce(fleet(a, b));
   vi.mocked(sink.updateLifecycle).mockRejectedValueOnce(Error('offline'));
   expect((await session().runOnce(fleet())).failedLifecycleUpdates).toBe(1);
   expect(await store.listPendingLifecycleEffects()).toHaveLength(1);
   await session().runOnce(fleet());
-  expect(vi.mocked(sink.updateLifecycle).mock.calls.map(([u]) => u.assignedLFDIs)).toEqual([[a], [b], [a]]);
+  expect(vi.mocked(sink.updateLifecycle).mock.calls.map(([u]) => u.assignedLFDIs)).toEqual([[a, b], [a, b]]);
   expect((await store.listControls())[0].completedLFDIs).toBeUndefined();
 });
 
@@ -592,7 +592,7 @@ it('does not let a later admission authorize reports for a pending departure', a
   expect(statuses()).toEqual([6]);
 });
 
-it('continues other recipients when an old grouped lifecycle delivery fails', async () => {
+it('preserves the group of a stored lifecycle effect', async () => {
   const { store, session, sink } = fixture();
   const order = { ...legacy, lastStatus: 2, intent: { ...legacy.intent, assignedLFDIs: [a, b] } } as StoredControl;
   await store.saveControl(order);
@@ -604,7 +604,7 @@ it('continues other recipients when an old grouped lifecycle delivery fails', as
   vi.mocked(sink.updateLifecycle).mockRejectedValueOnce(Error('offline'));
   await session().runOnce(fleet());
   await session().runOnce(fleet());
-  expect(vi.mocked(sink.updateLifecycle).mock.calls.map(([u]) => u.assignedLFDIs)).toEqual([[a], [b], [a]]);
+  expect(vi.mocked(sink.updateLifecycle).mock.calls.map(([u]) => u.assignedLFDIs)).toEqual([[a, b], [a, b]]);
 });
 
 it.each([false, true])('clears a pending departure across non-admission and restart (completed %s)', async completed => {
@@ -929,4 +929,48 @@ it('answers a recorded departure when the round of the non-admission leaves its 
   await session().runOnce(fleet(b));
   expect(vi.mocked(sink.dispatch).mock.calls.map(([intent]) => intent.assignedLFDIs)).toEqual([[b]]);
   expect(statuses()).toEqual([6]);
+});
+
+it('groups each departure separately and omits completions before delivery', async () => {
+  const { session, store, poller, sink } = fixture();
+  const c = 'c'.repeat(40);
+  const { delivered: [intent] } = await session().runOnce(fleet(a, b, c));
+  await poller.poll(fleet(c));
+  await poller.poll(fleet());
+  const effects = await store.listPendingLifecycleEffects();
+  expect(effects.map(e => e.update.assignedLFDIs)).toEqual([[a, b], [c]]);
+  await session().recordOutcome(intent.internalEventId, 'completed', b);
+  await session().runOnce(fleet());
+  expect(vi.mocked(sink.updateLifecycle).mock.calls.map(([u]) => u.assignedLFDIs)).toEqual([[a], [c]]);
+});
+
+it.each(['cancelled', 'superseded', 'withdrawn', 'rejected', 'completed'])('checks revisions without loading a %s order again', async state => {
+  const { session, store, poller, sink, serve, transport } = fixture();
+  if (state === 'withdrawn') serve(2);
+  if (state === 'rejected') sink.dispatch = async () => ({ status: 'terminal-rejected' });
+  const { delivered } = await session().runOnce(fleet(a));
+  if (state === 'completed') await session().recordOutcome(delivered[0].internalEventId, 'completed');
+  if (state === 'cancelled' || state === 'superseded') {
+    serve(state === 'cancelled' ? 2 : 4);
+    await session().runOnce(fleet(a));
+  }
+  const load = vi.spyOn(store, 'loadControl');
+  await poller.poll(fleet());
+  transport.getBodies.set('/events', () => controlXml({ mRID: 'shared', fixedW: 200 }));
+  expect((await poller.poll(fleet(a))).rejectedControlMrids).toEqual(['shared']);
+  expect(load).not.toHaveBeenCalled();
+});
+
+it('admits eligible known members through an assignment failure until confirmed departure', async () => {
+  const { session, sink } = fixture();
+  const snapshot = fleet(b);
+  snapshot.devices.push(
+    { lFDI: a, programs: [], unresolved: 'read', lastProgramMrids: ['program'] },
+    { lFDI: 'c'.repeat(40), programs: [], unresolved: 'read' },
+    { lFDI: 'd'.repeat(40), programs: [], unresolved: 'read', lastProgramMrids: ['program'], eligible: false },
+  );
+  const { delivered: [intent] } = await session().runOnce(snapshot);
+  expect(intent.assignedLFDIs.sort()).toEqual([a, b]);
+  await session().runOnce(fleet(b));
+  expect(sink.updateLifecycle).toHaveBeenCalledWith(expect.objectContaining({ assignedLFDIs: [a] }));
 });

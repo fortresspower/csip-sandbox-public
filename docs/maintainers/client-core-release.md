@@ -114,9 +114,11 @@ Use one live writer per store and connection. Share the same store instance acro
 pollers, sessions and responders. Separate wrappers or processes need external
 serialization. No new store or sink method is required.
 
-A new event goes to the readable, eligible recipients immediately. A device that
-recovers after one failed read misses that event. A failed read preserves existing
-recipients and program hints. A first cancellation or supersession prevents a later
+A new event immediately includes eligible devices with a readable route for its
+program. Failure of another control list protects existing assignments from
+removal without blocking admission. When assignment discovery fails for a device,
+use its last known program membership. A device with no known membership stays
+out. Later confirmed departures follow the usual removal procedure. A first cancellation or supersession prevents a later
 start even if no device was readable. No control starts at or beyond its latest end.
 After uncertain dispatch, `reconcile` must inspect the exact original intent without
 creating work. Only `not-admitted` permits a retry for the remaining live recipients.
@@ -127,12 +129,15 @@ Report outcomes per device. An unnamed report covers current recipients. A forme
 recipient can still finish by name. Both `recordOutcome` and `queueControlResponse`
 require a stored route. Reports during admission are provisional. The first final
 host report closes the recipient even when responses are disabled. A lifecycle
-callback acknowledges only its own update. Handle repeated callbacks idempotently
-and expect one recipient per new callback.
+callback covers the unfinished devices of one decision. If it throws, the whole
+group is retried except for devices that have since finished. Handle repeated
+calls idempotently. Stored group updates are delivered without splitting.
 
 Flushes send up to eight responses concurrently. Within each device and event,
 receipt precedes start and the final comes last. A host final may replace an
 unattempted poll choice. Once attempted, only the identical payload can be retried.
+If a POST succeeds but recording success fails, the same store instance retries
+only the save. A restart in that interval can repeat the POST.
 Each resource request has one deadline including DNS, using the transport's
 `timeoutMs` or 30 seconds by default. A timeout leaves delivery uncertain.
 Inspect `responses.held` or `flushResponses().held` for pairs requiring reconciliation

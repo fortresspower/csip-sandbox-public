@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { domain, latestControlEnd, serial, step, type Order } from './control-state.js';
+import { domain, latestControlEnd, members, serial, step, type Order } from './control-state.js';
 import { settle } from './poll-responses.js';
 import { deviceHref } from './device-inventory.js';
 import { isCanonicalLfdi } from './identity.js';
 import { CsipDiscoveryError, ResourceClient } from './resource-client.js';
 import {
+  controlAdmissionState,
   type AssignmentSnapshot,
   type SessionStore,
 } from './session-store.js';
@@ -73,15 +74,15 @@ export function deriveInternalEventId(connectionId: string, wireMrid: string): s
     .digest('hex')}`;
 }
 
-function materialFingerprint(route: ProgramRoute, control: CsipDerControl, legacyPrimacy?: number): string {
+function materialFingerprint(route: ProgramRoute, control: CsipDerControl, programPrimacy?: number): string {
   return createHash('sha256').update(JSON.stringify({
     programMrid: route.mRID,
-    programPrimacy: legacyPrimacy,
+    programPrimacy,
     wireMrid: control.mRID,
     creationTime: control.creationTime,
     interval: control.interval,
-    randomizeStart: legacyPrimacy === undefined ? control.randomizeStart || undefined : undefined,
-    randomizeDuration: legacyPrimacy === undefined ? control.randomizeDuration || undefined : undefined,
+    randomizeStart: programPrimacy === undefined ? control.randomizeStart || undefined : undefined,
+    randomizeDuration: programPrimacy === undefined ? control.randomizeDuration || undefined : undefined,
     control: control.DERControlBase,
     replyTo: control.replyTo ?? null,
     responseRequired: control.responseRequired,
@@ -154,7 +155,14 @@ export class ControlPoller {
     type List = Awaited<ReturnType<ResourceClient['derControls']>>;
     const lists = new Map<string, List | undefined>();
     const readable = new Map<ProgramRoute, List>();
-    // Read every list before admitting events. A later failure can affect an earlier route.
+    const retained = new Map<string, string[]>();
+    for (const device of snapshot.devices) {
+      if (device.unresolved === undefined || !canAdmit(device.lFDI)) continue;
+      for (const program of device.lastProgramMrids ?? []) {
+        if (!retained.has(program)) retained.set(program, []);
+        retained.get(program)!.push(device.lFDI);
+      }
+    }
     for (const route of programs) {
       let href: string;
       try { href = deviceHref(resources, route.controlListHref); }
@@ -176,7 +184,7 @@ export class ControlPoller {
       else for (const id of route.assignedLFDIs) unresolved.add(id);
     }
     for (const [route, list] of readable) {
-      const assigned = route.assignedLFDIs.filter(id => !unresolved.has(id));
+      const assigned = [...route.assignedLFDIs, ...retained.get(route.mRID) ?? []];
       // DERProgramList supplies the function set rate. Honor explicit rates on older control lists.
       const seconds = list.pollRate ?? route.listPollRate;
       if (seconds !== undefined) pollRates.push({ controlListHref: route.controlListHref, seconds });
@@ -201,18 +209,24 @@ export class ControlPoller {
     const assignments = new Map(snapshot.devices.map(d => [d.lFDI, new Set(d.programs.map(p => p.mRID))]));
     const ids = new Set(events.keys());
     for (const record of await store.listControls()) {
-      if (record.intent.connectionId === connectionId) ids.add(record.internalEventId);
+      const { internalEventId: id, intent } = record;
+      if (intent.connectionId !== connectionId) continue;
+      const event = events.get(id);
+      if (event && (record.materialFingerprint !== materialFingerprint(event.route, event.control, intent.programPrimacy)
+        || (record.randomizationKnown && ((intent.randomizeStart ?? 0) !== (event.control.randomizeStart ?? 0)
+          || (intent.randomizeDuration ?? 0) !== (event.control.randomizeDuration ?? 0))))) {
+        rejected.add(event.control.mRID);
+      }
+      const state = controlAdmissionState(record);
+      const completed = state === 'accepted' && record.completedLFDIs
+        && intent.assignedLFDIs.every(d => members(record.completedLFDIs!).has(d));
+      if (record.lastStatus >= 2 || state === 'withdrawn' || state === 'terminal-rejected' || completed) ids.delete(id);
+      else ids.add(id);
     }
     for (const eventId of ids) {
       const event = events.get(eventId);
       if (event && rejected.has(event.control.mRID)) continue;
       await step(store, eventId, async existing => {
-        if (existing && event && existing.materialFingerprint !== event.fingerprint
-          && (existing.intent.randomizeStart !== undefined || existing.intent.randomizeDuration !== undefined
-            || existing.materialFingerprint !== materialFingerprint(event.route, event.control, existing.intent.programPrimacy))) {
-          rejected.add(event.control.mRID);
-          return;
-        }
         const status = event?.control.EventStatus.currentStatus;
         if (existing) {
           const { intent, admissionState: state } = existing;
@@ -247,11 +261,11 @@ export class ControlPoller {
           return;
         }
         if (!event) return;
-        const { control, route, fingerprint, priorities } = event;
+        const { control, route, priorities } = event;
         // Observation of an existing order does not authorize a new handover.
         for (const id of priorities.keys()) if (!canAdmit(id)) priorities.delete(id);
         if (!priorities.size && control.EventStatus.currentStatus < 2) return;
-        let programPrimacy = 255;
+        let programPrimacy = priorities.size ? 255 : route.primacy;
         for (const priority of priorities.values()) programPrimacy = Math.min(programPrimacy, priority);
         const intent: ControlIntent = {
           family: 'csip',
@@ -272,7 +286,8 @@ export class ControlPoller {
         };
         const live = intent.eventStatus < 2 && now() < latestControlEnd(intent);
         const stored: Order = {
-          internalEventId: eventId, materialFingerprint: fingerprint, lastStatus: intent.eventStatus,
+          internalEventId: eventId, materialFingerprint: materialFingerprint(route, control, programPrimacy),
+          randomizationKnown: true, lastStatus: intent.eventStatus,
           intent, admissionState: live ? 'pending' : 'withdrawn', finalStatusByLFDI: {},
         };
         await store.saveControl(stored);
