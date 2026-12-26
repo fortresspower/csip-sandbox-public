@@ -932,13 +932,16 @@ export function subscriptionOwner(xml: string) {
   return { href: requiredString(node, '@_href'), callback: requiredString(node, 'notificationURI') };
 }
 
-export function parseSubscriptions(xml: string) {
-  const root = parseRoot(xml, 'SubscriptionList');
-  const items = listItems(root, 'Subscription').map(node => ({
+const member = (node: RawRecord) => ({
     href: requiredString(node, '@_href'), resource: requiredString(node, 'subscribedResource'),
     callback: requiredString(node, 'notificationURI'), limit: requiredNumber(node, 'limit'),
     encoding: requiredNumber(node, 'encoding'), level: requiredString(node, 'level'), conditional: node.Condition !== undefined,
-  }));
+});
+export const parseSubscription = (xml: string) => member(parseRoot(xml, 'Subscription'));
+
+export function parseSubscriptions(xml: string) {
+  const root = parseRoot(xml, 'SubscriptionList');
+  const items = listItems(root, 'Subscription').map(member);
   return { href: requiredString(root, '@_href'), all: requiredNumber(root, '@_all'), results: requiredNumber(root, '@_results'), items };
 }
 

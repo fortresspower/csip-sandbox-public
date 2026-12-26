@@ -83,3 +83,12 @@ it('returns no partial list past 2000 pages', async () => {
   await expect(new SubscriptionClient({ origin, request }, '/s').list()).rejects.toThrow();
   expect(calls).toBe(2000);
 }, 15000);
+
+it('verifies the retained member against a fresh read before duplicate removal', async () => {
+  const { request, client } = fixture();
+  const xml = page(1).replace(/<SubscriptionList[^>]*><Subscription /, '<Subscription '+ns+' ').replace('</SubscriptionList>', '');
+  for (const body of [xml, xml.replace('>0</limit>', '>1</limit>'), xml.replace('/devices', '/other'), xml.replace('+S1', '+S2')]) {
+    request.mockResolvedValueOnce({status:200,body,headers:{}});
+    expect(await client().matches({...proposed, location:origin+'/s/1'})).toBe(body === xml);
+  }
+});

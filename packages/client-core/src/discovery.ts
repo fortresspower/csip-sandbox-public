@@ -209,8 +209,7 @@ export class AssignmentDiscovery {
         throwIfAborted(options.signal);
         if (resourceCount > this.#maxResources) throw error;
         return { lFDI, programs: [], unresolved: error instanceof Error ? error.message : String(error) };
-      }
-      if (paths) this.#onBranch?.(lFDI, paths);
+      } finally { if (paths) this.#onBranch?.(lFDI, paths); }
       return {
         lFDI,
         ...(device.href ? { href: device.href } : {}),

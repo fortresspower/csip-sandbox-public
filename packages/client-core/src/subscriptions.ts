@@ -1,4 +1,4 @@
-import { subscriptionData as readOffers, sfdiFromLfdi as sfdi, parseSubscriptions, subscriptionOwner, serializeSubscription } from '@fortress-csip/protocol';
+import { subscriptionData as readOffers, sfdiFromLfdi as sfdi, parseSubscriptions, parseSubscription, subscriptionOwner, serializeSubscription } from '@fortress-csip/protocol';
 import { CsipProtocolError, type CsipTransport } from './types.js';
 import { withRequestDeadline } from './request-deadline.js';
 
@@ -70,6 +70,13 @@ export class SubscriptionClient {
       check(locations.length === 1);
       return this.member(locations[0][1]);
     } catch { throw new CsipProtocolError('Unsafe subscription Location', res.status); }
+  }
+
+  async matches(expected: SubscriptionMember) {
+    const location = this.member(expected.location);
+    const item = parseSubscription((await this.send('GET', location)).body);
+    return this.member(item.href) === location && item.callback === expected.callback && item.resource === expected.resource
+      && item.limit === expected.limit && item.encoding === 0 && item.level === '+S1' && !item.conditional;
   }
 
   async remove(location: string, callback: string, beforeSend?: () => void) {
