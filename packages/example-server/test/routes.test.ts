@@ -151,3 +151,9 @@ describe('routes', () => {
     expect(store.wire()).toHaveLength(0);
   });
 });
+
+it.each([-10001, 10001, 0.5, '10'])('refuses invalid opModFixedW %s before queuing', async opModFixedW => {
+  const { app, store } = makeApp();
+  await request(app).post('/test/dercontrol').send({ mRID: 'test', opModFixedW }).expect(400);
+  expect(store.controls()).toEqual([]);
+});

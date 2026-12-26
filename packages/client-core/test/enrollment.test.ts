@@ -118,7 +118,7 @@ describe('in-band EndDevice enrollment', () => {
     expect(await store.loadEndDevice(LFDI)).toBeUndefined();
   });
 
-  it('recovers from a stale saved href and a concurrent server conflict', async () => {
+  it.each(['single', 'fleet'])('recovers from a stale saved href and a concurrent server conflict (%s)', async mode => {
     let fixture!: RunningFixture;
     let registered = false;
     let postCount = 0;
@@ -148,9 +148,84 @@ describe('in-band EndDevice enrollment', () => {
       store,
     });
 
-    await expect(enrollment.reconcile(`${fixture.prefix}/capability`, LFDI))
-      .resolves.toMatchObject({ href: `${fixture.prefix}/devices/winner`, eligible: true });
+    const capability = `${fixture.prefix}/capability`;
+    const winner = { href: `${fixture.prefix}/devices/winner`, eligible: true };
+    if (mode === 'fleet') {
+      const result = await enrollment.reconcileFleet(capability, [LFDI]);
+      expect(result.devices).toMatchObject([winner]);
+      expect(result.failures).toBeUndefined();
+    } else {
+      await expect(enrollment.reconcile(capability, LFDI)).resolves.toMatchObject(winner);
+    }
     expect(postCount).toBe(1);
+  });
+
+  it.each([400, 401, 403, 409, 422, 429, 201, 204])('isolates a failed fleet creation with HTTP %i', async status => {
+    const refused = 'a'.repeat(40);
+    const created = 'b'.repeat(40);
+    const visible = [LFDI];
+    const posts: string[] = [];
+    let reads = 0;
+    const fixture = await startFixture(async (request, response) => {
+      if (pathOf(request) === '/cap') {
+        response.end(xml('DeviceCapability', link('EndDeviceListLink', '/devices'), ' pollRate="30"'));
+      } else if (request.method === 'GET') {
+        reads++;
+        response.end(xml('EndDeviceList', visible.map(id =>
+          `<EndDevice href="/devices/${id}"><lFDI>${id}</lFDI></EndDevice>`).join('')));
+      } else {
+        const { lFDI } = parseEndDevice(await readBody(request));
+        posts.push(lFDI);
+        if (lFDI === refused) {
+          response.writeHead(status).end('response text');
+        } else {
+          visible.push(lFDI);
+          response.writeHead(201, { location: `/devices/${lFDI}` }).end();
+        }
+      }
+    });
+    fixtures.push(fixture);
+    const store = new CountingStore();
+    const resources = new ResourceClient({ transport: fixture.transport, store });
+    const enrollment = new EndDeviceEnrollment({ resources, store, concurrency: 1 });
+    const targets = [LFDI, refused, created];
+    const result = await enrollment.reconcileFleet('/cap', targets);
+    expect(result.failures).toEqual([{ lFDI: refused, status }]);
+    expect(result.devices.map(d => d.lFDI)).toEqual([LFDI, created]);
+    expect(result.snapshot.endDevices.map(d => d.lFDI)).toEqual(visible);
+    expect(result.inventoryChanged).toBe(true);
+    expect(posts).toEqual([refused, created]);
+    expect(reads).toBe(2);
+    expect(store.batchWrites).toBe(1);
+    expect(await store.loadEndDevice(refused)).toBeUndefined();
+    const next = await enrollment.reconcileFleet('/cap', targets, { snapshot: result.snapshot });
+    expect(next.inventoryChanged).toBe(false);
+    const refreshed = status === 409 || status === 201 || status === 204;
+    if (refreshed) expect(next.snapshot).not.toBe(result.snapshot);
+    else expect(next.snapshot).toBe(result.snapshot);
+    expect(next.failures).toEqual(result.failures);
+    expect(posts).toEqual([refused, created, refused]);
+    expect(reads).toBe(refreshed ? 3 : 2);
+  });
+
+  it.each([408, 503, 'broken list'])('keeps %s as a fleet error', async fault => {
+    const fixture = await startFixture((request, response) => {
+      if (pathOf(request) === '/cap') {
+        response.end(xml('DeviceCapability', link('EndDeviceListLink', '/devices'), ' pollRate="30"'));
+      } else if (request.method === 'GET') {
+        response.end(fault === 'broken list' ? '<broken' : xml('EndDeviceList', ''));
+      } else {
+        response.writeHead(Number(fault)).end();
+      }
+    });
+    fixtures.push(fixture);
+    const store = new CountingStore();
+    const resources = new ResourceClient({ transport: fixture.transport, store });
+    const enrollment = new EndDeviceEnrollment({ resources, store });
+    await expect(enrollment.reconcileFleet('/cap', [LFDI])).rejects.toMatchObject(
+      fault === 'broken list' ? { name: 'CsipDiscoveryError' } : { status: fault },
+    );
+    expect(store.batchWrites).toBe(0);
   });
 
   it('refreshes a changed fleet snapshot, reuses an unchanged one, and rejects invalid bindings', async () => {

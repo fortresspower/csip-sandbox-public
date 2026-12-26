@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   ControlPoller,
-  ControlRevisionError,
   MemorySessionStore,
   ResourceClient,
   type AssignmentSnapshot,
@@ -46,7 +45,7 @@ describe('control polling', () => {
     }
     const store = new CountingStore();
     const resources = new ResourceClient({ transport, store });
-    const poller = new ControlPoller({ connectionId: 'partner-a', resources, store, now: () => 1_000 });
+    const poller = new ControlPoller({ connectionId: 'partner-a', resources, store, now: () => 250 });
 
     const result = await poller.poll(snapshot);
     expect(result.pollRates).toEqual([
@@ -68,7 +67,7 @@ describe('control polling', () => {
 
     expect((await poller.poll(snapshot)).intents).toEqual([]);
     expect(store.controlWrites, 'an unchanged poll must not rewrite durable controls').toBe(2);
-    const restarted = new ControlPoller({ connectionId: 'partner-a', resources, store, now: () => 1_001 });
+    const restarted = new ControlPoller({ connectionId: 'partner-a', resources, store, now: () => 251 });
     expect((await restarted.poll(snapshot)).intents).toEqual([]);
   });
 
@@ -85,7 +84,7 @@ describe('control polling', () => {
       connectionId: 'partner-a',
       resources: new ResourceClient({ transport, store }),
       store,
-      now: () => 1_000,
+      now: () => 250,
     });
 
     const [pending] = (await poller.poll(snapshot)).intents;
@@ -97,7 +96,7 @@ describe('control polling', () => {
     expect(await store.loadControl(pending.internalEventId)).toMatchObject({ admissionState: 'withdrawn' });
 
     fixedW = -1300;
-    await expect(poller.poll(snapshot)).rejects.toBeInstanceOf(ControlRevisionError);
+    expect((await poller.poll(snapshot)).rejectedControlMrids).toEqual([pending.wireMrid]);
     expect(await store.loadControl(pending.internalEventId))
       .toMatchObject({ materialFingerprint: expect.any(String), lastStatus: 2 });
   });
@@ -109,10 +108,10 @@ describe('control polling', () => {
     const storeA = new MemorySessionStore();
     const storeB = new MemorySessionStore();
     const [a] = (await new ControlPoller({
-      connectionId: 'partner-a', resources: new ResourceClient({ transport, store: storeA }), store: storeA,
+      connectionId: 'partner-a', resources: new ResourceClient({ transport, store: storeA }), store: storeA, now: () => 250,
     }).poll(snapshot)).intents;
     const [b] = (await new ControlPoller({
-      connectionId: 'partner-b', resources: new ResourceClient({ transport, store: storeB }), store: storeB,
+      connectionId: 'partner-b', resources: new ResourceClient({ transport, store: storeB }), store: storeB, now: () => 250,
     }).poll(snapshot)).intents;
     expect(a.internalEventId).not.toBe(b.internalEventId);
   });
@@ -158,10 +157,10 @@ describe('control polling', () => {
     const poller = new ControlPoller({
       connectionId: 'partner-a', resources: new ResourceClient({ transport, store }), store,
     });
-    await expect(poller.poll(snapshot)).rejects.toThrow(/reserved responseRequired/i);
+    expect((await poller.poll(snapshot)).unresolvedLFDIs).toEqual([DEVICE_ALPHA]);
 
     transport.getBodies.set('/feeds/alpha', () => controlXml({ mRID: 'bad-status', fixedW: 1, currentStatus: 9 }));
-    await expect(poller.poll(snapshot)).rejects.toThrow(/currentStatus/i);
+    expect((await poller.poll(snapshot)).unresolvedLFDIs).toEqual([DEVICE_ALPHA]);
     expect(await store.listPendingControls()).toEqual([]);
   });
 });

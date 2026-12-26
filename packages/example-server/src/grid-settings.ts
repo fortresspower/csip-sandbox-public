@@ -28,13 +28,11 @@ export function checkGridMrid(value: string, field: string): void {
 }
 
 /** Curves are stored with their owner. Only the server chooses the link and creation time. */
-export function checkedSetting(setting: EventSetting, creationTime: number, allowWatts: boolean) {
+export function checkedSetting(setting: EventSetting, creationTime: number, allowFixedPower: boolean) {
   if (Object.keys(setting).length !== 1) throw new Error('provide exactly one control mode');
   if ('opModFixedW' in setting) {
-    if (!allowWatts) throw new Error('opModFixedW is only supported for events');
-    if (!Number.isFinite(setting.opModFixedW) || Math.abs(setting.opModFixedW) > 5_000) {
-      throw new Error('opModFixedW must be within -5000..5000 W');
-    }
+    if (!allowFixedPower) throw new Error('opModFixedW is only supported for events');
+    integer(setting.opModFixedW, -10_000, 10_000, 'opModFixedW');
     return { opModFixedW: setting.opModFixedW };
   }
   if ('opModFixedPFInjectW' in setting) {

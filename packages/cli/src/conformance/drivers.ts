@@ -27,6 +27,12 @@ export function guidedOperatorDriver(
   };
 }
 
+export function describeFixedPower(value: number): string {
+  if (value === 0) return '0 (idle)';
+  const basis = value < 0 ? 'maximum charge rate' : 'maximum power or maximum discharge rate';
+  return `${value} (${Math.abs(value) / 100}% of ${basis})`;
+}
+
 export function describeInstruction(
   instruction: OperatorInstruction,
   pollTimeoutMs: number,
@@ -66,7 +72,7 @@ export function describeInstruction(
       `  target:            ${instruction.targetLabel}`,
       `  start (epoch s):   ${instruction.start}`,
       `  duration:          ${instruction.durationSeconds} seconds`,
-      `  opModFixedW:       ${instruction.opModFixedW} W`,
+      `  opModFixedW:       ${describeFixedPower(instruction.opModFixedW)}`,
       '  responseRequired:  request accepted, started, and terminal responses',
       '  replyTo:           a same-origin link that accepts DERControlResponse',
       ...waiting,

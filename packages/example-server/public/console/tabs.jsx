@@ -54,7 +54,7 @@
     const [useMax, setUseMax] = useState(false);
     const [maxLim, setMaxLim] = useState(2000);
     const [useFixed, setUseFixed] = useState(true);
-    const [fixedW, setFixedW] = useState(-3000);
+    const [fixedW, setFixedW] = useState(6000);
     const [flash, setFlash] = useState(null);
     const [learn, setLearn] = useState(false);
 
@@ -70,8 +70,8 @@
 
     const preset = (p) => {
       setConnect('unset'); setUseMax(false); setUseFixed(false);
-      if (p === 'discharge') { setUseFixed(true); setFixedW(-3000); }
-      if (p === 'charge') { setUseFixed(true); setFixedW(2000); }
+      if (p === 'discharge') { setUseFixed(true); setFixedW(6000); }
+      if (p === 'charge') { setUseFixed(true); setFixedW(-4000); }
       if (p === 'cap') { setUseMax(true); setMaxLim(2000); }
       if (p === 'idle') { setUseFixed(true); setFixedW(0); }
       if (p === 'disconnect') { setConnect('false'); }
@@ -79,6 +79,10 @@
     };
 
     const send = async () => {
+      if (useFixed && (fixedW === '' || !Number.isInteger(Number(fixedW)) || Math.abs(fixedW) > 10000)) {
+        setFlash({ ok: false, msg: 'Enter an integer from −10000 to 10000' });
+        return;
+      }
       const res = await c.dispatchControl(ctrl);
       setFlash(res.ok ? { ok: true, msg: `202 Accepted · queued ${ctrl.mRID}` } : { ok: false, msg: res.status ? `${res.status}` : 'server unreachable — switch to Simulated in Config' });
       ctr.current += 1; setMRID('CTL-' + ctr.current);
@@ -94,8 +98,8 @@
       h(U.Card, { title: 'Compose DERControl', sub: 'Sandbox admin (JSON) — stands in for your aggregator’s control logic; not a 2030.5 message. It queues a control the server serves to the client as the 2030.5 DERControlList (XML) shown below.', className: 'span-compose',
         right: h(U.Button, { size: 'sm', variant: 'ghost', icon: 'doc', onClick: () => setLearn(true) }, 'Learn more') },
         h('div', { className: 'presets' },
-          h(U.Button, { size: 'sm', variant: 'ghost', icon: 'arrowDown', onClick: () => preset('discharge') }, 'Discharge 3 kW'),
-          h(U.Button, { size: 'sm', variant: 'ghost', icon: 'arrowUp', onClick: () => preset('charge') }, 'Charge 2 kW'),
+          h(U.Button, { size: 'sm', variant: 'ghost', icon: 'arrowDown', onClick: () => preset('discharge') }, 'Discharge 60%'),
+          h(U.Button, { size: 'sm', variant: 'ghost', icon: 'arrowUp', onClick: () => preset('charge') }, 'Charge 40%'),
           h(U.Button, { size: 'sm', variant: 'ghost', icon: 'bolt', onClick: () => preset('cap') }, 'Cap 2 kW'),
           h(U.Button, { size: 'sm', variant: 'ghost', icon: 'power', onClick: () => preset('idle') }, 'Idle'),
           h(U.Button, { size: 'sm', variant: 'ghost', icon: 'plug', onClick: () => preset('disconnect') }, 'Disconnect'),
@@ -119,11 +123,11 @@
         h('div', { className: 'mode-row' },
           h('div', { className: 'mode-head' },
             h(U.Toggle, { checked: useFixed, onChange: setUseFixed }),
-            h('div', null, h('div', { className: 'mode-t' }, 'opModFixedW'), h('div', { className: 'mode-s' }, 'BASIC-013/014 · signed setpoint · − discharge / + charge'))),
+            h('div', null, h('div', { className: 'mode-t' }, 'opModFixedW'), h('div', { className: 'mode-s' }, '0.01% units · Negative uses maximum charge rate. Positive uses maximum power or maximum discharge rate. The demo prefers the discharge rate.'))),
           useFixed && h('div', { className: 'mode-ctl' },
-            h('input', { className: 'range', type: 'range', min: -c.fixture.nameplateW, max: c.fixture.nameplateW, step: 100, value: fixedW, onChange: (e) => setFixedW(Number(e.target.value)) }),
-            h(U.NumberInput, { value: fixedW, onChange: (e) => setFixedW(Number(e.target.value)), style: { width: 96 } }),
-            h('span', { className: 'unit' }, 'W')),
+            h('input', { className: 'range', type: 'range', min: -10000, max: 10000, step: 1, value: fixedW, onChange: (e) => setFixedW(e.target.value) }),
+            h(U.NumberInput, { min: -10000, max: 10000, step: 1, value: fixedW, onChange: (e) => setFixedW(e.target.value), style: { width: 96 } }),
+            h('span', { className: 'unit' }, '× 0.01%')),
         ),
         h('div', { className: 'compose-foot' },
           h(U.Button, { variant: 'primary', icon: 'bolt', onClick: send }, 'Dispatch control'),
@@ -161,7 +165,7 @@
               h('span', { className: 'q-modes' },
                 q.opModConnect !== undefined && h(U.Badge, { tone: 'blue' }, 'connect=' + q.opModConnect),
                 q.opModMaxLimW !== undefined && h(U.Badge, { tone: 'neutral' }, 'maxLimW=' + q.opModMaxLimW),
-                q.opModFixedW !== undefined && h(U.Badge, { tone: flowTone(q.opModFixedW) }, 'fixedW=' + q.opModFixedW)),
+                q.opModFixedW !== undefined && h(U.Badge, { tone: flowTone(-q.opModFixedW) }, 'fixedW=' + q.opModFixedW / 100 + '%')),
             ))))),
       // learn-more modal
       learn && h(U.Modal, { title: 'Two layers: admin injection vs the 2030.5 wire', sub: 'why dispatch uses JSON but the protocol on the wire is XML', wide: true, onClose: () => setLearn(false) },

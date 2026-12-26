@@ -79,6 +79,8 @@ export interface CsipDerControl {
   creationTime: number;
   EventStatus: CsipEventStatus;
   interval: CsipDateTimeInterval;
+  randomizeStart?: number;
+  randomizeDuration?: number;
   DERControlBase: CsipDerControlBase;
 }
 

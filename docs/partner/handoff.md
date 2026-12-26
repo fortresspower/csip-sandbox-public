@@ -87,7 +87,7 @@ Enablement is staged, and the first stage executes nothing:
    proves the connection end to end while nothing can move.
 2. **Evidence review.** Both sides review what that phase produced against your conformance
    artifact.
-3. **One bounded command rehearsal.** A single control, bounded in watts and duration, agreed
+3. **One bounded command rehearsal.** A single control, bounded in duration and percentage of the applicable power limit, agreed
    in advance by both sides.
 4. **Return to telemetry-only.** The first pilot ends in viewer-scoped telemetry-only operation.
    Repeated or broader commands require separate Fortress authorization and another agreed window;

@@ -690,3 +690,17 @@ describe('telemetry publication', () => {
     });
   });
 });
+
+it('keeps visible telemetry routes when a missing device may have an unreadable identity', async () => {
+  const transport = new MemoryTransport();
+  telemetryGraph(transport);
+  const devices = transport.getBodies.get('/graph/devices')!();
+  transport.getBodies.set('/graph/devices', () => devices.replace('all="1" results="1"', 'all="2" results="2"')
+    .replace('</EndDeviceList>', '<EndDevice href="/bad"><lFDI/></EndDevice></EndDeviceList>'));
+  const publisher = new TelemetryPublisher({
+    resources: new ResourceClient({ transport, store: new MemorySessionStore() }),
+    source: { async read() { return fullSample(); } },
+  });
+  const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, 'b'.repeat(40)]));
+  expect(profiles.map(p => p.lFDI)).toEqual([DEVICE_ALPHA]);
+});

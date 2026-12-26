@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { aggregatorLfdiFromCertificate } from '@fortress-csip/client-core';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { aggregatorLfdiFromCertificate, AssignmentDiscovery, CsipSession } from '@fortress-csip/client-core';
 import { makePartnerApp } from '@fortress-csip/example-server/partner-app';
 import { MemoryPartnerPersistence } from '@fortress-csip/example-server/persistence/memory';
 import { directMtlsConnectionResolver } from '@fortress-csip/example-server/direct-mtls-auth';
@@ -105,6 +105,87 @@ describe('self-test', () => {
     expect(statusOf(report, 'enrollment.idempotent-registration')).toBe('pass');
     expect(statusOf(report, 'enrollment.two-distinct-devices')).toBe('pass');
   }, 60_000);
+
+  it.each([
+    ['assignment.exactly-one-target', 1, 'test-device-beta'],
+    ['assignment.move-retargets', 0, 'test-device-alpha'],
+  ] as const)('reports an unreadable device during %s', async (check, index, label) => {
+    const reconcile = AssignmentDiscovery.prototype.reconcile;
+    const spy = vi.spyOn(AssignmentDiscovery.prototype, 'reconcile').mockImplementation(async function (this: AssignmentDiscovery, ...args) {
+      const snapshot = await reconcile.apply(this, args);
+      const device = snapshot.devices.find(d => d.lFDI === [...args[1]][index]);
+      if (device && !device.programs.length) device.unresolved = 'response text';
+      return snapshot;
+    });
+    try {
+      const { report } = await selfTest();
+      const result = report.checks.find(entry => entry.id === check);
+      expect(result?.status).toBe('fail');
+      expect(result?.summary).toContain(label);
+      expect(result?.summary).toContain('could not be read');
+      expect(result?.summary).not.toContain('response text');
+      if (index === 1) expect(statusOf(report, 'assignment.empty-dispatches-none')).toBe('skip');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fails both pagination checks when an assignment list is unreadable', async () => {
+    const original = AssignmentDiscovery.prototype.reconcile;
+    const spy = vi.spyOn(AssignmentDiscovery.prototype, 'reconcile').mockImplementationOnce(async function (this: AssignmentDiscovery, ...args) {
+      const snapshot = await original.apply(this, args);
+      snapshot.devices[0].unresolved = 'unreadable';
+      return snapshot;
+    });
+    try {
+      const { report } = await selfTest();
+      expect(statusOf(report, 'pagination.accepts-l500')).toBe('fail');
+      expect(statusOf(report, 'pagination.preserves-page-size')).toBe('fail');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('fails isolation for a visible unknown device after restart', async () => {
+    let restarted = false;
+    const run = CsipSession.prototype.runOnce;
+    const sessions = new Set<CsipSession>();
+    const poll = vi.spyOn(CsipSession.prototype, 'runOnce').mockImplementation(async function (this: CsipSession, ...args) {
+      sessions.add(this);
+      restarted = sessions.size > 1;
+      return run.apply(this, args);
+    });
+    const original = AssignmentDiscovery.prototype.reconcile;
+    const spy = vi.spyOn(AssignmentDiscovery.prototype, 'reconcile').mockImplementation(async function (this: AssignmentDiscovery, ...args) {
+      const snapshot = await original.apply(this, args);
+      if (restarted) snapshot.unknownLFDIs = ['e'.repeat(40)];
+      return snapshot;
+    });
+    try {
+      expect(statusOf((await selfTest()).report, 'isolation.connection-scope')).toBe('fail');
+    } finally {
+      spy.mockRestore();
+      poll.mockRestore();
+    }
+  });
+
+  it.each(['unresolvedLFDIs', 'rejectedControlMrids'] as const)('fails repeat and restart checks for %s', async field => {
+    const run = CsipSession.prototype.runOnce;
+    let id: string | undefined;
+    const spy = vi.spyOn(CsipSession.prototype, 'runOnce').mockImplementation(async function (this: CsipSession, ...args) {
+      const result = await run.apply(this, args);
+      if (id) result[field] = [field === 'unresolvedLFDIs' ? 'a'.repeat(40) : id];
+      id ??= result.delivered[0]?.wireMrid;
+      return result;
+    });
+    try {
+      const { report } = await selfTest();
+      expect(statusOf(report, 'control.mrid-idempotent')).toBe('fail');
+      expect(statusOf(report, 'recovery.no-duplicate-delivery')).toBe('fail');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 
   it('delivers the bounded control to exactly the assigned device', async () => {
     const { report } = await selfTest();
@@ -341,21 +422,24 @@ describe('guided operator instructions', () => {
     expect(text).toContain('10 minute(s)');
   });
 
-  it('gives the exact control parameters to publish', () => {
+  it.each([
+    [-1500, '-1500 (15% of maximum charge rate)'],
+    [2500, '2500 (25% of maximum power or maximum discharge rate)'],
+  ] as const)('gives the exact control parameters for %i', (opModFixedW, description) => {
     const text = describeInstruction(
       {
         kind: 'control',
         mRID: 'fortress-csip-rehearsal-123',
         start: 1_788_000_000,
         durationSeconds: 300,
-        opModFixedW: -1_500,
+        opModFixedW,
         targetLfdi: 'a'.repeat(40),
         targetLabel: 'test-device-alpha',
       },
       600_000,
     ).join('\n');
     expect(text).toContain('fortress-csip-rehearsal-123');
-    expect(text).toContain('-1500 W');
+    expect(text).toContain(description);
     expect(text).toContain('300 seconds');
     expect(text).toContain('responseRequired');
     expect(text).toContain('replyTo');

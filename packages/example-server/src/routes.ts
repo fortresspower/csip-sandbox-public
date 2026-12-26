@@ -81,7 +81,7 @@ export function csipRouter(store: Store): Router {
   return r;
 }
 function controlXml(c: QueuedControl): string {
-  const interval = c.interval ?? { start: 0, duration: 600 };
+  const interval = c.interval ?? { start: Math.floor(Date.now() / 1000), duration: 600 };
   const primacy = c.primacy === undefined ? '' : `<primacy>${c.primacy}</primacy>`;
   const base = [c.opModConnect !== undefined ? `<opModConnect>${c.opModConnect}</opModConnect>` : '', c.opModMaxLimW !== undefined ? `<opModMaxLimW>${c.opModMaxLimW}</opModMaxLimW>` : '', c.opModFixedW !== undefined ? `<opModFixedW>${c.opModFixedW}</opModFixedW>` : ''].join('');
   return `<DERControl replyTo="/rsps" responseRequired="03"><mRID>${c.mRID}</mRID><creationTime>${c.creationTime ?? 0}</creationTime><EventStatus><currentStatus>${c.eventStatus ?? 1}</currentStatus></EventStatus><interval><start>${interval.start}</start><duration>${interval.duration}</duration></interval>${primacy}<DERControlBase>${base}</DERControlBase></DERControl>`;

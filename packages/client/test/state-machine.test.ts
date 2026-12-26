@@ -25,10 +25,11 @@ describe('CsipClient', () => {
     });
     const control = `<?xml version="1.0"?><DERControlList xmlns="urn:ieee:std:2030.5:ns" all="1" results="1">
       <DERControl replyTo="/partner/random-responses" responseRequired="03"><mRID>E1</mRID><creationTime>1</creationTime><EventStatus><currentStatus>1</currentStatus></EventStatus>
-      <interval><start>1</start><duration>600</duration></interval><DERControlBase><opModFixedW>-3000</opModFixedW></DERControlBase></DERControl></DERControlList>`;
+      <interval><start>1</start><duration>600</duration></interval><DERControlBase><opModFixedW>3000</opModFixedW></DERControlBase></DERControl></DERControlList>`;
     const t = fakeTransport(control);
     const client = new CsipClient({
       generator: g,
+      now: () => 100,
       transport: t,
       subscription: ['model101.W'],
       mupHref: '/mup/0',

@@ -160,7 +160,10 @@ export class SerializableSessionStore implements SessionStore {
   ): Promise<void> {
     this.#controls.set(control.internalEventId, copy(control));
     for (const effect of responseEffects) {
-      if (!this.#responses.has(effect.id)) this.#responses.set(effect.id, copy(effect));
+      const prior = this.#responses.get(effect.id);
+      if (!prior || (effect.origin === 'host' && prior.origin === 'poll' && !prior.attempted && !prior.sent)) {
+        this.#responses.set(effect.id, copy(effect));
+      }
     }
     for (const effect of lifecycleEffects) {
       if (!this.#lifecycle.has(effect.id)) this.#lifecycle.set(effect.id, copy(effect));

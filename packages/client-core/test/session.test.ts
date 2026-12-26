@@ -34,17 +34,17 @@ describe('CSIP session recovery', () => {
         if (fail) throw new Error('device plane unavailable');
         return { status: 'accepted' as const };
       },
-      async reconcile() { return { status: 'accepted' as const }; },
+      async reconcile() { return { status: 'not-admitted' as const }; },
       async updateLifecycle(): Promise<void> {},
     };
 
-    const first = new CsipSession({ connectionId: 'partner-a', resources, store, sink });
+    const first = new CsipSession({ now: () => 250, connectionId: 'partner-a', resources, store, sink });
     expect(await first.runOnce(snapshot)).toMatchObject({
       delivered: [], failedDeliveries: 1, responses: { sent: 0, failed: 0 },
     });
     expect(transport.requests.filter((request) => request.method === 'POST')).toEqual([]);
     fail = false;
-    const restarted = new CsipSession({ connectionId: 'partner-a', resources, store, sink });
+    const restarted = new CsipSession({ now: () => 250, connectionId: 'partner-a', resources, store, sink });
     const recovered = await restarted.runOnce(snapshot);
     expect(recovered.delivered).toHaveLength(1);
     expect(recovered.failedDeliveries).toBe(0);
@@ -80,6 +80,7 @@ describe('CSIP session recovery', () => {
     const store = new FailOnceAdmissionStore();
     const dispatched: string[] = [];
     const session = new CsipSession({
+      now: () => 250,
       connectionId: 'partner-a',
       resources: new ResourceClient({ transport, store }),
       store,
@@ -104,7 +105,7 @@ describe('CSIP session recovery', () => {
       failedDeliveries: 0,
       responses: { sent: 1, failed: 0 },
     });
-    expect(dispatched).toHaveLength(2);
+    expect(dispatched).toHaveLength(1);
     expect(store.attempts).toBe(2);
     expect(transport.requests.filter((request) => request.method === 'POST')).toHaveLength(1);
   });
@@ -118,6 +119,7 @@ describe('CSIP session recovery', () => {
     const resources = new ResourceClient({ transport, store });
     let session!: CsipSession;
     session = new CsipSession({
+      now: () => 250,
       connectionId: 'partner-a',
       resources,
       store,
@@ -181,6 +183,9 @@ describe('CSIP session recovery', () => {
       lifecycleUpdates: [],
       responses: { sent: 1, failed: 0 },
     });
+    const [{ internalEventId }] = await store.listControls();
+    expect(await store.loadResponseEffect([internalEventId, DEVICE_ALPHA, 6].join('\0')))
+      .toMatchObject({ origin: 'poll', sent: true });
     expect({ dispatches, reconciliations, lifecycleUpdates }).toEqual({
       dispatches: 1,
       reconciliations: 1,
@@ -255,6 +260,9 @@ describe('CSIP session recovery', () => {
       lifecycleUpdates: [expect.objectContaining({ kind: 'cancelled' })],
       responses: { sent: 2, failed: 0 },
     });
+    const [{ internalEventId }] = await store.listControls();
+    expect(await store.loadResponseEffect([internalEventId, DEVICE_ALPHA, 6].join('\0')))
+      .toMatchObject({ origin: 'poll', sent: true });
     expect(sinkCalls).toHaveLength(2);
     expect(actuated.size, 'the stable internalEventId makes sink reconciliation idempotent').toBe(1);
     expect(lifecycle).toEqual(['cancelled']);
@@ -346,6 +354,7 @@ describe('CSIP session recovery', () => {
     const store = new MemorySessionStore();
     let dispatches = 0;
     const session = new CsipSession({
+      now: () => 250,
       connectionId: 'partner-a',
       resources: new ResourceClient({ transport, store }),
       store,
@@ -379,6 +388,7 @@ describe('CSIP session recovery', () => {
     const store = new MemorySessionStore();
     const delivered: string[] = [];
     const session = new CsipSession({
+      now: () => 250,
       connectionId: 'partner-a',
       resources: new ResourceClient({ transport, store }),
       store,
@@ -392,7 +402,7 @@ describe('CSIP session recovery', () => {
       },
     });
 
-    await expect(session.runOnce(snapshot)).rejects.toBeDefined();
+    expect((await session.runOnce(snapshot)).unresolvedLFDIs).toEqual([DEVICE_ALPHA]);
     await session.runOnce(snapshot);
     await session.runOnce(snapshot);
     expect(delivered).toHaveLength(1);
@@ -414,13 +424,13 @@ describe('CSIP session recovery', () => {
         if (failLifecycle) throw new Error('state machine unavailable');
       },
     };
-    const session = new CsipSession({ connectionId: 'partner-a', resources, store, sink });
+    const session = new CsipSession({ now: () => 250, connectionId: 'partner-a', resources, store, sink });
     await session.runOnce(snapshot);
     status = 2;
     expect(await session.runOnce(snapshot)).toMatchObject({ failedLifecycleUpdates: 1 });
 
     failLifecycle = false;
-    const restarted = new CsipSession({ connectionId: 'partner-a', resources, store, sink });
+    const restarted = new CsipSession({ now: () => 250, connectionId: 'partner-a', resources, store, sink });
     expect(await restarted.runOnce(snapshot)).toMatchObject({
       failedLifecycleUpdates: 0,
       lifecycleUpdates: [expect.objectContaining({ kind: 'cancelled' })],

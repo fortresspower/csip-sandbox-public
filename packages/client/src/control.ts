@@ -8,7 +8,7 @@ export function applyControl(g: SyntheticGenerator, c: DERControl): string {
   if (b.opModConnect !== undefined) { g.setConnected(b.opModConnect); applied.push(`connect=${b.opModConnect}`); }
   if (b.opModMaxLimW !== undefined) { g.setMaxLimitW(b.opModMaxLimW); applied.push(`maxLimW=${b.opModMaxLimW}`); }
   if (b.opModFixedW !== undefined) {
-    if (b.opModFixedW < 0) g.setDischargeSetpoint(b.opModFixedW); else g.setChargeSetpoint(b.opModFixedW);
+    g.setFixedPower(b.opModFixedW);
     applied.push(`fixedW=${b.opModFixedW}`);
   }
   return `${c.mRID}: ${applied.join(', ') || 'no-op'}`;

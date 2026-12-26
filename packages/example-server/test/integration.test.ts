@@ -9,14 +9,14 @@ let server: Server; let base: string; let store: ReturnType<typeof makeApp>['sto
 
 beforeAll(async () => {
   const a = makeApp(); store = a.store;
-  await new Promise<void>((r) => { server = a.app.listen(0, r); });
-  base = `http://localhost:${(server.address() as any).port}`;
+  await new Promise<void>((r) => { server = a.app.listen(0, '127.0.0.1', r); });
+  base = `http://127.0.0.1:${(server.address() as any).port}`;
 });
 afterAll(() => server.close());
 
 describe('client <-> example-server loop', () => {
   it('a dispatched discharge control moves posted telemetry', async () => {
-    store.queueControl({ mRID: 'D1', opModFixedW: -3000 });
+    store.queueControl({ mRID: 'D1', opModFixedW: 6000 });
     const lFDI = '1111111111111111111111111111111111111111';
     const gen = new SyntheticGenerator({ lFDI, nameplateW: 5000, capacityWh: 13500, initialSoC: 50 });
     const transport = httpTransport(base);
@@ -33,7 +33,7 @@ describe('client <-> example-server loop', () => {
 
     const readings: string[] = await (await fetch(base + '/test/meter-readings')).json();
     expect(readings.length).toBeGreaterThanOrEqual(1);
-    expect(readings.some((x) => x.includes('<value>') && x.includes('-'))).toBe(true);  // negative => discharging
+    expect(readings.some((x) => x.includes('<value>-3000</value>'))).toBe(true);  // negative => discharging
     const wire: Array<{ path: string; body: string }> = await (await fetch(base + '/test/wire')).json();
     const responses = wire
       .filter((entry) => entry.path === '/rsps')

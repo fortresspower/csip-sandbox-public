@@ -83,7 +83,9 @@ This brings up both services and runs the full loop with zero partner code:
 Open **`http://localhost:7001/`** for a developer console to drive and observe the sandbox:
 
 - **Dispatch** — compose `opModConnect` / `opModMaxLimW` / `opModFixedW` + an mRID (with
-  presets) and watch the closed loop respond live, with a DERControl XML preview.
+  presets) and preview the XML. Enter `opModFixedW` in hundredths of a percent.
+  Negative values request charging relative to the maximum charge rate. Positive values
+  request delivery relative to maximum power or the maximum discharge rate.
 - **Telemetry** — the canonical 2030.5 telemetry **read**, with the point catalog folded in.
   Pick points by mRID (official or `fortress:`) from a searchable point drawer (search,
   Standard/Extended/Complete detail level, lane/tier facets, the full ~750-point dictionary
@@ -113,14 +115,14 @@ Watch the closed loop move telemetry — dispatch a discharge control, then read
 state:
 
 ```bash
-# Inject a -3 kW discharge setpoint via the example-server admin API
+# Request 60% delivery (3 kW on the 5 kW demo device)
 curl -s -X POST localhost:7001/test/dercontrol \
   -H 'Content-Type: application/json' \
-  -d '{"mRID":"DEMO","opModFixedW":-3000}'
+  -d '{"mRID":"DEMO","opModFixedW":6000}'
 
 # Within one control-poll interval, the client's reported real power goes negative
 curl -s localhost:7100/status
-# => {"snapshot":{...,"realPowerW":-3000,...},"lastControl":"DEMO: fixedW=-3000",...}
+# => {"snapshot":{...,"realPowerW":-3000,...},"lastControl":"DEMO: fixedW=6000",...}
 
 # Confirm the server received the telemetry the client posted back
 curl -s localhost:7001/test/meter-readings
@@ -235,14 +237,30 @@ Deployed transports use the server-trust policy described in [Transport / securi
 and authenticate Fortress with the connection-specific client certificate chain. They accept only a
 public DNS origin on HTTPS/TCP 443, re-resolve and reject private, mixed, and reserved answers,
 follow no redirects or cross-origin links, bound response bytes and deadlines, and use a
-connection-scoped circuit breaker.
+connection-scoped circuit breaker. Only failures without an HTTP answer, including connection,
+TLS and timeout failures, count toward opening the circuit. Any HTTP answer resets the count.
+If every resource answers 503, expect one request per resource reached in each round.
+There is no retry of a 503 within that round.
 
 For six-figure fleets, one caller-owned round starts with
 `ResourceClient.endDeviceFleet()`. The immutable snapshot is bound to that exact
 `ResourceClient`, DeviceCapability, and EndDeviceList; pass it to `reconcileFleet`, assignment
-reconciliation, and telemetry discovery so inventory is parsed once. A registration change
-returns a refreshed snapshot, while an unchanged fleet reuses the exact input snapshot. The
-library never hides a parsed snapshot across rounds.
+reconciliation, and telemetry discovery so inventory is parsed once. Use the returned
+snapshot after every registration change or HTTP 409, even when `inventoryChanged`
+is false. A round without creation or conflict reuses its input snapshot.
+
+Check `reconcileFleet().failures` for each target that could not be enrolled. HTTP failures
+carry the device LFDI and status. Local failures use status 0 with reason `invalid-link`,
+`unreadable-identity` or `absent`. Retry with a fresh inventory next round.
+
+Pass the full set of known identities to assignment discovery. When any identity is
+unreadable, missing known devices remain unresolved and keep their last program hints.
+Check `device.unresolved` before interpreting an empty assignment. Telemetry discovery
+omits unresolved and absent devices from the profiles it returns for that round.
+
+Share a single store instance for each connection. New controls use readable recipients
+immediately. See the [0.7.2 storage and delivery notes](docs/maintainers/client-core-release.md#072-release-note)
+for atomic writes, response deadlines and reconciliation.
 
 List discovery requests `l=500` when the advertised initial link omits a limit. `ResourceClient`
 still rejects pages over 500, more than 200,000 list items, link cycles, or more than 2,048 pages.
@@ -290,7 +308,7 @@ Use `npm run server:admin -- --help` for the command syntax and example JSON. On
 program, `default publish` replaces the current default and `default withdraw` removes it.
 Use `control publish` with a new mRID and a duration of 1–900 seconds for a timed event.
 Choose one of `--volt-var`, `--volt-watt` or `--fixed-pf`. The existing `--fixed-w` mode remains
-available for events. Use `control cancel` with the same program and event mRID to cancel.
+available for events and takes the same integer as `opModFixedW` (−10000 to 10000). Use `control cancel` with the same program and event mRID to cancel.
 
 Discovery exposes `defaultControlHref` when a default exists. Read it with
 `ResourceClient.defaultDerControl()` and follow voltage curve links with `ResourceClient.derCurve()`.
@@ -305,13 +323,17 @@ CSIP BASIC inverter-control matrix):
 |---|---|
 | `opModConnect` | connect / disconnect — disconnect drives reported power to 0 |
 | `opModMaxLimW` | clamp the maximum reported active power |
-| `opModFixedW` | signed setpoint — negative discharges (power < 0, SoC trends down), positive charges |
+| `opModFixedW` | integer −10000 to 10000 in 0.01% units. Negative charges against `setMaxChargeRateW`. Positive delivers against `setMaxW` or `setMaxDischargeRateW`. |
+
+The example client and browser simulator use `maxChargeRateW` for charging and prefer
+`maxDischargeRateW` for positive commands. Each missing rate falls back to `nameplateW`,
+which represents `setMaxW` in the demo. Battery telemetry reports discharge as negative watts.
 
 **Example-server admin (`/test/*`)** — for driving and inspecting the loop:
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /test/dercontrol` | inject a `DERControl` dispatch (JSON body, e.g. `{"mRID":"X","opModFixedW":-3000}`) |
+| `POST /test/dercontrol` | inject a `DERControl` dispatch (JSON body, e.g. `{"mRID":"X","opModFixedW":6000}`) |
 | `GET /test/meter-readings` | what telemetry the server received |
 | `GET /test/der-statuses` | what `DERStatus` documents it received |
 | `POST /test/reset` | clear all in-memory stores |

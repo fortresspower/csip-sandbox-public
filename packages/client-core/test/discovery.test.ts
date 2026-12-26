@@ -136,7 +136,7 @@ describe('assignment discovery', () => {
     ['link cycle', { cycle: true }],
     ['cross-origin link', { crossOrigin: true }],
     ['partially failed graph', { failProgram: true }],
-  ])('fails closed for %s and clears any previous target snapshot', async (_name, fault) => {
+  ])('limits the impact of %s to the affected resources', async (_name, fault) => {
     const state: GraphState = {
       assignments: { 'device-alpha': 'alpha', 'device-beta': 'beta' },
       etag: 1,
@@ -157,8 +157,18 @@ describe('assignment discovery', () => {
       maxResources: 16,
     });
 
-    await expect(discovery.reconcile(`${fixture.prefix}/capability`, new Set([DEVICE_ALPHA, DEVICE_BETA])))
-      .rejects.toBeInstanceOf(CsipDiscoveryError);
+    const result = discovery.reconcile(`${fixture.prefix}/capability`, new Set([DEVICE_ALPHA, DEVICE_BETA]));
+    if ('unknown' in fault) {
+      expect((await result).unknownLFDIs).toEqual(['3'.repeat(40)]);
+      return;
+    }
+    if ('crossOrigin' in fault || 'failProgram' in fault) {
+      const snapshot = await result;
+      expect(snapshot.devices).toHaveLength(2);
+      expect(snapshot.devices.every(d => d.unresolved && !d.programs.length)).toBe(true);
+      return;
+    }
+    await expect(result).rejects.toBeInstanceOf(CsipDiscoveryError);
     expect(await store.loadAssignmentSnapshot()).toMatchObject({ valid: false, devices: [] });
   });
 
@@ -236,7 +246,8 @@ describe('assignment discovery', () => {
         responseRequired: '00',
         creationTime: 1,
         eventStatus: 1,
-        interval: { start: 1, duration: 1_000 },
+        interval: { start: 1, duration: 90 },
+        randomizeDuration: 10,
         control: { opModFixedW: -500 },
       },
     });
@@ -372,8 +383,8 @@ describe('assignment discovery', () => {
     });
 
     const withoutAggregator = new AssignmentDiscovery({ resources, store });
-    await expect(withoutAggregator.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi])))
-      .rejects.toBeInstanceOf(CsipDiscoveryError);
+    expect((await withoutAggregator.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi]))).unknownLFDIs)
+      .toEqual([aggregatorLfdi]);
   });
 
   it('derives the aggregator LFDI from the transport client certificate automatically', async () => {
@@ -453,7 +464,7 @@ describe('assignment discovery', () => {
     }
   });
 
-  it('still rejects unknown or case-insensitive duplicate LFDIs when aggregator LFDI is configured', async () => {
+  it('reports unknown and rejects case-insensitive duplicate LFDIs when aggregator LFDI is configured', async () => {
     const aggregatorLfdi = 'aaaa000000000000000000000000000000004444';
     const childLfdi = deviceLfdi('partner-synthetic', 'site-49');
     let mode: 'unknown' | 'dup-child' | 'dup-agg' = 'unknown';
@@ -486,7 +497,9 @@ describe('assignment discovery', () => {
       aggregatorLfdi,
     });
 
-    for (const nextMode of ['unknown', 'dup-child', 'dup-agg'] as const) {
+    expect((await discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi]))).unknownLFDIs)
+      .toEqual(['9'.repeat(40)]);
+    for (const nextMode of ['dup-child', 'dup-agg'] as const) {
       mode = nextMode;
       await expect(discovery.reconcile(`${fixture.prefix}/sep2/dcap`, new Set([childLfdi])))
         .rejects.toBeInstanceOf(CsipDiscoveryError);

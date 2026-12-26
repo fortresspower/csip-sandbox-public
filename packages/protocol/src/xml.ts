@@ -49,7 +49,7 @@ const parser = new XMLParser({
   trimValues: true,
 });
 
-function parseRoot(xml: string, rootName: string, options: XmlParseOptions = {}): RawRecord {
+function parseDocument(xml: string, options: XmlParseOptions): RawRecord {
   const maxBytes = options.maxBytes ?? DEFAULT_XML_MAX_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
     throw new Error('XML size limit must be a positive safe integer');
@@ -66,7 +66,14 @@ function parseRoot(xml: string, rootName: string, options: XmlParseOptions = {})
     throw new Error(`Malformed XML: ${validation.err.msg}`);
   }
 
-  const document = parser.parse(xml) as RawRecord;
+  return parser.parse(xml) as RawRecord;
+}
+
+function parseRoot(xml: string, rootName: string, options: XmlParseOptions = {}): RawRecord {
+  return documentRoot(parseDocument(xml, options), rootName);
+}
+
+function documentRoot(document: RawRecord, rootName: string): RawRecord {
   const root = asRecord(singleton(document[rootName], rootName, true), rootName);
   if (scalarString(root['@_xmlns'], 'xmlns') !== NS) {
     throw new Error(`${rootName} must use the IEEE 2030.5 XML namespace`);
@@ -158,7 +165,7 @@ function listItems(root: RawRecord, itemName: string): RawRecord[] {
 }
 
 function listMetadata(root: RawRecord, itemCount: number): Omit<Sep2List<never>, 'items'> {
-  const all = parseNumber(root['@_all'] ?? root.all, 'all') ?? itemCount;
+  const all = parseNumber(root['@_all'] ?? root.all, 'all');
   const results = parseNumber(root['@_results'] ?? root.results, 'results') ?? itemCount;
   const pollRate = parseNumber(root.pollRate ?? root['@_pollRate'], 'pollRate');
 
@@ -173,7 +180,8 @@ function listMetadata(root: RawRecord, itemCount: number): Omit<Sep2List<never>,
     : undefined;
 
   return {
-    all,
+    all: all ?? itemCount,
+    ...(all === undefined ? { allOmitted: true } : {}),
     results,
     ...(pollRate !== undefined ? { pollRate } : {}),
     ...(nextHref !== undefined ? { nextHref } : {}),
@@ -319,13 +327,13 @@ function parseMirrorUsagePointRecord(root: RawRecord): MirrorUsagePoint {
   };
 }
 
-function parseEndDeviceRecord(device: RawRecord): EndDevice {
+function parseEndDeviceRecord(device: RawRecord, lFDI = requiredString(device, 'lFDI')): EndDevice {
   const href = resourceHref(device);
   const functionSetAssignmentsListLink = linkHref(device, 'FunctionSetAssignmentsListLink');
   const derListLink = linkHref(device, 'DERListLink');
   return {
     ...(href !== undefined ? { href } : {}),
-    lFDI: requiredString(device, 'lFDI'),
+    lFDI,
     ...(functionSetAssignmentsListLink !== undefined
       ? { FunctionSetAssignmentsListLink: functionSetAssignmentsListLink }
       : {}),
@@ -353,7 +361,13 @@ export function parseDeviceCapability(
 
 export function parseEndDeviceList(xml: string, options: XmlParseOptions = {}): Sep2List<EndDevice> {
   const root = parseRoot(xml, 'EndDeviceList', options);
-  const items = listItems(root, 'EndDevice').map(parseEndDeviceRecord);
+  // Keep the identity even if a malformed link makes this entry unusable.
+  // A missing resource href lets inventory classification isolate that device.
+  const items = listItems(root, 'EndDevice').map(device => {
+    const lFDI = optionalString(device, 'lFDI') ?? '';
+    try { return parseEndDeviceRecord(device, lFDI); }
+    catch { return { lFDI }; }
+  });
   return { ...listMetadata(root, items.length), items };
 }
 
@@ -431,7 +445,11 @@ function parseControlBase(control: RawRecord): DERControlBase {
   const base = raw === '' ? {} : asRecord(raw, 'DERControlBase');
   const opModConnect = optionalBoolean(base, 'opModConnect');
   const opModMaxLimW = optionalNumber(base, 'opModMaxLimW');
-  const opModFixedW = optionalNumber(base, 'opModFixedW');
+  const fixed = optionalString(base, 'opModFixedW');
+  if (fixed !== undefined && (!/^[+-]?\d+$/.test(fixed) || Math.abs(Number(fixed)) > 10_000)) {
+    throw new Error('opModFixedW must be an integer within -10000..10000');
+  }
+  const opModFixedW = fixed === undefined ? undefined : Number(fixed);
   const opModVoltVar = linkHref(base, 'opModVoltVar');
   const opModVoltWatt = linkHref(base, 'opModVoltWatt');
   const result: DERControlBase = {
@@ -476,6 +494,8 @@ export function serializeDERControl(control: DERControl, options: { listItem?: b
       potentiallySupersededTime: control.EventStatus.potentiallySupersededTime,
     },
     interval: { duration: control.interval.duration, start: control.interval.start },
+    randomizeDuration: control.randomizeDuration,
+    randomizeStart: control.randomizeStart,
     DERControlBase: controlBaseInner(control.DERControlBase),
   };
   return options.listItem ? builder.build({ DERControl: value }) : xmlDocument('DERControl', value);
@@ -535,6 +555,8 @@ export function parseDERControlList(
       throw new Error('responseRequired must be a one-byte hexadecimal value');
     }
     const responseRequired = rawResponseRequired.toLowerCase();
+    const randomizeDuration = optionalNumber(control, 'randomizeDuration');
+    const randomizeStart = optionalNumber(control, 'randomizeStart');
     const eventDateTime = optionalNumber(eventStatus, 'dateTime');
     const potentiallySuperseded = optionalBoolean(eventStatus, 'potentiallySuperseded');
     const potentiallySupersededTime = optionalNumber(eventStatus, 'potentiallySupersededTime');
@@ -554,6 +576,8 @@ export function parseDERControlList(
         start: requiredNumber(interval, 'start'),
         duration: requiredNumber(interval, 'duration'),
       },
+      ...(randomizeDuration !== undefined ? { randomizeDuration } : {}),
+      ...(randomizeStart !== undefined ? { randomizeStart } : {}),
       DERControlBase: parseControlBase(control),
     };
   });
@@ -596,6 +620,25 @@ export function serializeMirrorMeterReading(
 /** Parses one MirrorMeterReading that carries a Reading. */
 export function parseMirrorMeterReading(xml: string, options: XmlParseOptions = {}): MirrorMeterReading {
   return parseMirrorMeterReadingRecord(parseRoot(xml, 'MirrorMeterReading', options));
+}
+
+/** Preserve the complete ReadingType and interval for each entry in a mirror update. */
+export function parseMirrorReadingUpdate(xml: string, options: XmlParseOptions = {}): MirrorMeterReading[] {
+  const document = parseDocument(xml, options);
+  let entries: RawRecord[];
+  if (document.MirrorMeterReadingList === undefined) {
+    entries = [documentRoot(document, 'MirrorMeterReading')];
+  } else {
+    const root = documentRoot(document, 'MirrorMeterReadingList');
+    entries = listItems(root, 'MirrorMeterReading');
+    const { results } = listMetadata(root, entries.length);
+    if (!entries.length || results !== entries.length) throw new Error('invalid MirrorMeterReadingList count');
+  }
+  return entries.map(entry => {
+    const reading = parseMirrorMeterReadingRecord(entry);
+    checkedReadingValue(reading.Reading.value);
+    return reading;
+  });
 }
 
 /** Canonical batch form (IEEE 2030.5 section 10.11.3(d)): one interval per POST. */

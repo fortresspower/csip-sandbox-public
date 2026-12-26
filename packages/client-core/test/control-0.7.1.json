@@ -1,0 +1,28 @@
+{
+  "internalEventId": "csip-39bc9c2bfdc3f0b3765d2506fb34a3ac520c497af9487b3bf0a3efacb68b0417",
+  "materialFingerprint": "6fc442481a3102a3dbafae6c4e8612c72e0b5395b831ef112af9b16c2c2591c1",
+  "lastStatus": 0,
+  "intent": {
+    "family": "csip",
+    "connectionId": "test",
+    "internalEventId": "csip-39bc9c2bfdc3f0b3765d2506fb34a3ac520c497af9487b3bf0a3efacb68b0417",
+    "wireMrid": "shared",
+    "programMrid": "program",
+    "programPrimacy": 5,
+    "assignedLFDIs": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "replyTo": "/reply",
+    "responseRequired": "02",
+    "creationTime": 100,
+    "eventStatus": 0,
+    "interval": {
+      "start": 200,
+      "duration": 300
+    },
+    "control": {
+      "opModFixedW": 100
+    }
+  },
+  "admissionState": "accepted"
+}

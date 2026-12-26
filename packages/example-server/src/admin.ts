@@ -16,6 +16,11 @@ export function adminRouter(store: Store): Router {
   });
   r.post('/test/dercontrol', (req, res) => {
     if (!req.body?.mRID) { res.status(400).end(); return; }   // guard: a control needs an mRID
+    const fixed = req.body.opModFixedW;
+    if (fixed !== undefined && (!Number.isInteger(fixed) || Math.abs(fixed) > 10_000)) {
+      res.status(400).send('opModFixedW must be an integer within -10000..10000');
+      return;
+    }
     store.queueControl(req.body);
     store.logWire({ dir: 'admin', method: 'POST', path: '/test/dercontrol', status: 202, label: `inject DERControl · ${req.body.mRID} (sandbox admin — not 2030.5)`, body: JSON.stringify(req.body, null, 2) });
     res.status(202).end();
