@@ -13,7 +13,7 @@ export function responseId(eventId: string, lFDI: string, status: CsipResponseSt
   return `${eventId}\0${lFDI}\0${status}`;
 }
 
-const finals: CsipResponseStatus[] = [3, 4, 6, 7, 10, 252, 253];
+const finals: CsipResponseStatus[] = [3, 4, 6, 7, 8, 9, 10, 13, 14, 252, 253, 254];
 export const isFinalResponse = (status: CsipResponseStatus) => finals.includes(status);
 export async function effectsFor(store: SessionStore, ids: string[]) {
   if (!ids.length) return [];

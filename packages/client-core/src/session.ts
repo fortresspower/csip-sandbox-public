@@ -156,7 +156,9 @@ export class CsipSession {
           order.admissionState = status;
           order.completedLFDIs = order.completedLFDIs?.filter(d => order.finalStatusByLFDI[d] === null);
           delete order.pendingRemovalLFDIs;
-          const effects = controlResponseEffects(intent, 252, now);
+          // A rejection does not decide between finals that are held for manual reconciliation.
+          const effects = controlResponseEffects(intent, 252, now)
+            .filter(e => order.finalStatusByLFDI[e.response.endDeviceLFDI] !== null);
           for (const effect of effects) order.finalStatusByLFDI[effect.response.endDeviceLFDI] = 252;
           await store.completeControlAdmission(order, effects);
         }

@@ -862,3 +862,40 @@ it.each(['rejected', 'thrown'])('keeps reporting a stored hold after a lost save
     expect((await current.flushResponses()).held).toEqual([{ internalEventId: legacy.internalEventId, lFDI: a }]);
   }
 });
+
+it.each([8, 9, 13, 14, 254] as const)('gives no withdrawal answer or update after a final %i', async status => {
+  const { session, store, sink, statuses } = fixture();
+  const { delivered: [intent] } = await session().runOnce(fleet(a, b));
+  await queueControlResponse(store, intent, status, 260, a);
+  await session().runOnce(fleet(b));
+  expect(statuses()).toEqual([status]);
+  expect(sink.updateLifecycle).not.toHaveBeenCalled();
+});
+
+it('keeps a sent 14 of an earlier version as the final answer', async () => {
+  const { session, store, statuses } = fixture();
+  const intent = { ...legacy.intent, assignedLFDIs: [a, b] } as ControlIntent;
+  await store.saveControl({ ...legacy, admissionState: 'accepted', intent } as StoredControl);
+  const [effect] = controlResponseEffects({ ...intent, assignedLFDIs: [a] }, 14, 240);
+  await store.saveResponseEffect({ ...effect, sent: true });
+  await session().runOnce(fleet(b));
+  expect(statuses()).toEqual([]);
+  expect((await store.loadControl(intent.internalEventId))?.finalStatusByLFDI?.[a]).toBe(14);
+});
+
+it('keeps contradictory finals held when the uncertain dispatch turns out rejected', async () => {
+  const { session, store, sink, statuses } = fixture();
+  const intent = { ...legacy.intent, assignedLFDIs: [a, b] } as ControlIntent;
+  await store.saveControl({ ...legacy, admissionState: 'uncertain', intent } as StoredControl);
+  for (const status of [3, 7] as const) {
+    const [effect] = controlResponseEffects({ ...intent, assignedLFDIs: [a] }, status, 240);
+    await store.saveResponseEffect(effect);
+  }
+  sink.reconcile = async () => ({ status: 'terminal-rejected' });
+  const held = [{ internalEventId: intent.internalEventId, lFDI: a }];
+  expect((await session().runOnce(fleet(a, b))).responses.held).toEqual(held);
+  expect(statuses()).toEqual([]);
+  expect(statuses(b)).toEqual([252]);
+  const restarted = new Proxy(store, { get: (target, key) => (target as any)[key].bind(target) });
+  expect((await fixture(restarted).session().flushResponses()).held).toEqual(held);
+});
