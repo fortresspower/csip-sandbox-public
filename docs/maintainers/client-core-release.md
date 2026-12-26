@@ -108,6 +108,81 @@ IEEE 2030.5 `DERStatus` field set with opt-in `statusEncoding: 'standard'` on
 `TelemetryProfile`, and per-part measurement timestamps (`TelemetrySample.timestamps`).
 Default behavior and legacy wire documents remain unchanged.
 
+## 0.7.2 release note
+
+Use one live writer per store and connection. Share the same store instance across
+pollers, sessions and responders. Separate wrappers or processes need external
+serialization. No new store or sink method is required.
+
+A new event goes to the readable, eligible recipients immediately. A device that
+recovers after one failed read misses that event. A failed read preserves existing
+recipients and program hints. A first cancellation or supersession prevents a later
+start even if no device was readable. No control starts at or beyond its latest end.
+After uncertain dispatch, `reconcile` must inspect the exact original intent without
+creating work. Only `not-admitted` permits a retry for the remaining live recipients.
+During a randomized extension, loss of the program still cancels the order. Removal
+of the event alone at its nominal end is expected after handover.
+
+Report outcomes per device. An unnamed report covers current recipients. A former
+recipient can still finish by name. Both `recordOutcome` and `queueControlResponse`
+require a stored route. Reports during admission are provisional. The first final
+host report closes the recipient even when responses are disabled. A lifecycle
+callback acknowledges only its own update. Handle repeated callbacks idempotently
+and expect one recipient per new callback.
+
+Flushes send up to eight responses concurrently. Within each device and event,
+receipt precedes start and the final comes last. A host final may replace an
+unattempted poll choice. Once attempted, only the identical payload can be retried.
+Each resource request has one deadline including DNS, using the transport's
+`timeoutMs` or 30 seconds by default. A timeout leaves delivery uncertain.
+Inspect `responses.held` or `flushResponses().held` for pairs requiring reconciliation
+after contradictory non-admission or multiple credible legacy finals.
+
+Persist the entire control and all effects, including sent finals. Use
+`completeControlAdmission` to replace the order and insert missing effects atomically.
+Replace an existing effect only when a host final matches an unsent, unattempted
+poll effect under the same ID. Preserve the host time and origin in that case.
+Retain `pendingRemovalLFDIs`, `removedLFDIs`, `completedLFDIs`, `provisionalResponses`
+and `finalStatusByLFDI` on the control, plus `origin`, `attempted` and `discarded` on
+responses. An empty final map marks a normalized order. A null entry holds a device.
+The first flush checks old records for discarded status 252 on accepted orders.
+A legacy final can be repeated after an uncertain delivery. Silent completion
+missing from old records cannot be reconstructed.
+
+Always use the returned `reconcileFleet` snapshot, including after a 409 when
+`inventoryChanged` is false. Inspect `failures` for unsuccessful creations. Local
+failures have status 0 and reason `unreadable-identity`, `invalid-link` or `absent`.
+A malformed identity prevents proving absence of unmatched devices. An unusable
+link affects only its own device. Telemetry discovery skips both unresolved and
+absent devices. In partial assignment snapshots supply `goneLFDIs` (possibly empty)
+to distinguish confirmed absences from devices outside the caller's inventory.
+Omitting the field retains full-inventory behavior. Preserve `eligible: false` on
+device assignments observed solely for earlier orders.
+
+Discovery reports unknown devices in `unknownLFDIs` and marks unreadable assignments
+with `unresolved`. Poll and session results include `unresolvedLFDIs` for assignment
+and control list failures. A missing optional program or event list contributes no
+events. Short pages continue by offset and only parsed resources enter the ETag cache.
+
+A new event uses the union of recipients across routes and their most important primacy.
+Check `rejectedControlMrids` on poll and session results for conflicting copies or material changes.
+Other events continue in the same round. The intent carries optional `randomizeStart` and
+`randomizeDuration` limits in seconds. Assignment tracking includes both positive extensions.
+Sinks should report completion per device and ignore late cancellations for finished orders.
+
+Program priority changes leave existing events intact. For 0.7.1 records the client also checks the original fingerprint
+using the priority saved with the intent. No store migration or re-enrollment is required.
+
+### Conditions for the host
+
+Treat the store as a unit. If a read or write fails, stop the round and repeat it
+once storage recovers. Host calls on one connection run one after another. Return
+promptly, do the work outside the call, never wait in one callback for another
+and set your own time limit. A custom transport must stop the request when its
+abort signal fires or an identical response can arrive late. Repeated calls must be
+harmless because a device that already sent status 6 or 7 under 0.7.1 may trigger
+another cancellation callback when it leaves the fleet after upgrade.
+
 ## 0.7.1 release note
 
 Client-core now sends complete EndDevice registrations and exposes assigned defaults and

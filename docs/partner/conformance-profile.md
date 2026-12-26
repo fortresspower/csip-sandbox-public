@@ -27,7 +27,7 @@ the server supports:
 - idempotent `POST` to the discovered EndDeviceList and a `Location` response;
 - `DELETE` at the discovered EndDevice resource;
 - FunctionSetAssignments and assigned DERProgram discovery;
-- a DERControlList per assigned DERProgram;
+- a DERControlList for programs that advertise events;
 - the control's discovered response destination;
 - standard MirrorUsagePoint publication; and
 - DER status and capability destinations when advertised.
@@ -36,6 +36,9 @@ the server supports:
 honors slower rates and clamps faster requests to a five-minute minimum.
 For optional per-reading registration, see the
 [client-core usage guide](../../README.md#production-shaped-client-core).
+
+On a registered mirror, the example server accepts a `MirrorMeterReading` or a
+`MirrorMeterReadingList`. A rejected entry leaves all readings unchanged.
 
 Lists support `s` and `l` pagination. Fortress
 requests `l=500` when an advertised initial list link omits `l`; the partner must accept and return
@@ -66,22 +69,37 @@ discovery, and telemetry match server-returned EndDevice `lFDI` and MirrorUsageP
 Case differences do not distinguish devices. Duplicate or ambiguous identities remain an error.
 
 The partner may include the aggregator's own EndDevice in the EndDeviceList. Assignment
-discovery skips an entry outside the known registrations only if its LFDI matches the
-aggregator LFDI. Any other unknown LFDI invalidates the assignment snapshot.
+discovery skips that entry and lists other unrecognized devices in `unknownLFDIs`.
+An unreadable assignment or program list marks each affected device as `unresolved`.
+Poll and session results include these devices and those with unreadable event lists in
+`unresolvedLFDIs`. A failed read does not imply assignment removal. An explicit cancellation
+or supersession still applies to every recipient of the event.
+
+New events use readable recipients immediately. The group is fixed at first selection.
+A device that recovers on the next poll cannot join that event. A pending dispatch
+keeps the recipients selected before a failed read. A first terminal observation
+prevents a later start, including when all recipients were unreadable.
 
 The partner owns assignments. Only EndDevices whose discovered FunctionSetAssignments link to a
 DERProgram are targets for that program. Fortress intersects those LFDIs with its registered,
 execution-eligible devices and dispatches nobody on a missing, empty, stale, or ambiguous result.
-Removing an active assignment produces a stand-down through the normal cancellation and restore
-path; it does not fall back to a fleet broadcast.
+Removing an active assignment cancels the order only for the device that left.
 
 ## Initial control profile
 
-The initial interoperable control is a bounded `DERControl` using `opModFixedW`. The interval uses
-epoch seconds, has a positive duration, and is bounded to 900 seconds by the example server.
+The initial interoperable control is a bounded `DERControl` using `opModFixedW`. Its signed integer
+value ranges from −10000 to 10000 in hundredths of a percent. Negative values request
+charging relative to the maximum charge rate (`setMaxChargeRateW`). Positive values
+request delivery relative to maximum power (`setMaxW`) or the maximum discharge rate
+(`setMaxDischargeRateW`). The example client uses the discharge rate when available
+and falls back to nameplate power for either missing rate. For example, with a 2 kW
+charge rate and a 4 kW discharge rate, −2500 requests 500 W of charging and 2500 requests
+1 kW of delivery.
+
+The interval uses epoch seconds and has a positive duration. The example server limits it to 900 seconds.
 Deployment policy may impose a smaller per-device limit. The example server accepts one mode
 per event. Its optional [grid settings](../../README.md#registration-and-grid-settings) extend
-the fixed-watt profile. For control polling, client-core uses the DERProgramList `pollRate`
+the fixed-power profile. For control polling, client-core uses the DERProgramList `pollRate`
 unless the DERControlList advertises its own rate.
 
 The server supplies:

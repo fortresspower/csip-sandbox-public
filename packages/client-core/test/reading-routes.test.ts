@@ -462,3 +462,48 @@ describe('per-reading-type MirrorUsagePoint registration', () => {
     expect(publisher.diagnostics().pending).toBe(0);
   });
 });
+
+it.each(['status', 'cross-origin', 'empty', 'capability', 'refused', 'device', 'provisioned'])(
+  'isolates a telemetry link failure on the %s path', async fault => {
+    const transport = server();
+    const bad = 'https://other.example/status';
+    transport.provisioned.push(
+      provisionedUsagePoint(fault === 'provisioned' ? bad : '/a', 'first', DEVICE_ALPHA),
+      provisionedUsagePoint('/b', 'second', DEVICE_BETA),
+    );
+    const request = transport.request.bind(transport);
+    transport.request = async (method, href, options) => {
+      const result = await request(method, href, options);
+      if (href.includes('/graph/devices') && fault === 'device') {
+        result.body = result.body.replace('/graph/ders/alpha', '/bad%xy');
+      }
+      if (href.includes('/graph/ders/alpha')) {
+        if (fault === 'refused') return { ...result, status: 403 };
+        if (fault === 'capability') result.body = result.body.replace('DERStatusLink', 'DERCapabilityLink');
+        const link = fault === 'empty' ? '' : fault === 'cross-origin' ? bad : '/bad%xy';
+        if (fault !== 'provisioned') result.body = result.body.replace('/posting/alpha/status', link);
+      }
+      return result;
+    };
+    const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+    const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]));
+    expect(profiles.map(p => p.lFDI)).toEqual([DEVICE_BETA]);
+    expect(publisher.diagnostics().quarantine).toEqual([{ lFDI: DEVICE_ALPHA, reason: expect.any(String) }]);
+  },
+);
+
+it.each(['registration', 'inventory'])('isolates a reading route link failure during %s', async fault => {
+  const transport = server();
+  const publisher = publisherFor(transport, () => ({ timestamp: T0 }));
+  if (fault === 'registration') transport.registrationFaults.push('cross-origin');
+  else {
+    await discover(publisher);
+    transport.mirrors[0].href = 'https://other.example/reading';
+  }
+  const profiles = await publisher.discover('/graph/capability', new Set([DEVICE_ALPHA, DEVICE_BETA]), {
+    registerReadingTypes: true,
+  });
+  expect(profiles.map(p => p.lFDI)).toEqual([DEVICE_BETA]);
+  expect(profiles[0].readingRoutes).toHaveLength(4);
+  expect(publisher.diagnostics().quarantine).toMatchObject([{ lFDI: DEVICE_ALPHA }]);
+});

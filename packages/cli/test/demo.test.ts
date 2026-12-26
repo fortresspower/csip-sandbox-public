@@ -145,7 +145,7 @@ describe('demo --verify', () => {
         const status = options.dispatchStatus ?? 202;
         return new Response(null, { status });
       }
-      const realPowerW = dispatched && options.settles !== false ? -2950 : 1200;
+      const realPowerW = dispatched && options.settles !== false ? 1500 : 0;
       return Response.json({ snapshot: { realPowerW } });
     }) as unknown as typeof globalThis.fetch;
     return { fetch: fetchImpl, posted };

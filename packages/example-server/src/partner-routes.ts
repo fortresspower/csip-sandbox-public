@@ -4,7 +4,7 @@ import {
   parseDERControlResponse,
   parseDERStatus,
   parseEndDeviceRegistration,
-  parseMirrorMeterReading,
+  parseMirrorReadingUpdate,
   parseMirrorUsagePoint,
   sfdiFromLfdi,
   serializeDefaultDERControl,
@@ -211,8 +211,8 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const mirror = await requireMirrorToken(domain, connectionId, request.params.mirrorToken);
     const body = bodyText(request);
-    const parsed = parseXml('MirrorMeterReading', () => parseMirrorMeterReading(body));
-    await domain.updateMirrorReading(mirror, parsed);
+    const parsed = parseXml('mirror update', () => parseMirrorReadingUpdate(body));
+    await domain.updateMirrorReadings(mirror, parsed);
     await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'mirror-reading', deviceLfdi: mirror.deviceLfdi, xml: body });
     response.status(204).end();
   }));

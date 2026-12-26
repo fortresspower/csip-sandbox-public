@@ -60,12 +60,12 @@ describe('server-admin command layer', () => {
     expect(await domain.controls('partner-a')).toEqual([expect.objectContaining({ mRID: 'bounded-control', opModFixedW: -3_000 })]);
   });
 
-  it('requires a fixed-watt value before publishing and accepts explicit zero', async () => {
+  it('requires a fixed power percentage before publishing and accepts explicit zero', async () => {
     const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence() });
     await domain.createConnection('test', AGGREGATOR);
     await domain.createProgram('test', 'grid', 'AA00');
-    const publish = (watts: string) => runAdminCommand(domain, [
-      'control', 'publish', '--connection', 'test', '--program', 'grid', '--mrid', 'zero', '--fixed-w', watts,
+    const publish = (value: string) => runAdminCommand(domain, [
+      'control', 'publish', '--connection', 'test', '--program', 'grid', '--mrid', 'zero', '--fixed-w', value,
     ], () => {});
     for (const blank of ['', '  ', '\t']) {
       await expect(publish(blank)).rejects.toThrow(/fixed-w/);
@@ -75,7 +75,7 @@ describe('server-admin command layer', () => {
     expect(await domain.controls('test')).toMatchObject([{ mRID: 'zero', opModFixedW: 0 }]);
   });
 
-  it('accepts scientific notation for primacy, timing and fixed watts', async () => {
+  it('accepts scientific notation for primacy, timing and fixed power percentages', async () => {
     const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence() });
     await domain.createConnection('test', AGGREGATOR);
     const scope = ['--connection', 'test', '--program', 'grid'];
@@ -97,8 +97,8 @@ describe('server-admin command layer', () => {
     ])).rejects.toThrow(/duration/i);
     await expect(runAdminCommand(domain, [
       'control', 'publish', '--connection', 'partner-a', '--program', 'dispatch', '--mrid', 'too-large',
-      '--duration', '300', '--fixed-w', '-5001',
-    ])).rejects.toThrow(/-5000\.\.5000/i);
+      '--duration', '300', '--fixed-w', '-10001',
+    ])).rejects.toThrow(/-10000\.\.10000/i);
   });
 
   it('prints help and rejects mixed, unsupported or malformed settings before writing', async () => {
@@ -164,4 +164,15 @@ describe('server-admin command layer', () => {
       responseRequired: '80',
     })).rejects.toThrow(/responseRequired/i);
   });
+});
+
+it('accepts full-scale fixed power in both directions and rejects fractions', async () => {
+  const domain = new PartnerDomain({ persistence: new MemoryPartnerPersistence(), now: () => 100 });
+  await domain.createConnection('test', AGGREGATOR);
+  await domain.createProgram('test', 'grid', 'AA00');
+  const publish = (opModFixedW: number) => domain.publishControl({
+    connectionId: 'test', programId: 'grid', mRID: 'event' + opModFixedW, start: 100, duration: 60, opModFixedW,
+  });
+  for (const value of [-10000, 10000]) expect((await publish(value)).opModFixedW).toBe(value);
+  await expect(publish(0.5)).rejects.toThrow(/integer/);
 });

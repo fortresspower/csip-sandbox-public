@@ -1,3 +1,4 @@
+import { tryNormalizeLfdi } from './identity.js';
 import {
   parseDERProgramList,
   parseDefaultDERControl,
@@ -18,6 +19,8 @@ import {
   serializeMirrorUsagePoint,
   type Sep2List,
 } from '@fortress-csip/protocol';
+import { DEFAULT_TIMEOUT_MS } from './transport.js';
+import { withRequestDeadline } from './request-deadline.js';
 import { CsipProtocolError, type CsipResponse, type CsipTransport } from './types.js';
 import type { SessionStore } from './session-store.js';
 import type {
@@ -87,8 +90,8 @@ export class ResourceClient {
   readonly #maxItems: number;
   readonly #maxPageItems: number;
   readonly #requestedPageItems: number;
-  /** Cached pages of each MirrorUsagePointList, so a registration can drop them before the next read. */
-  readonly #mirrorListPages = new Map<string, Set<string>>();
+  /** Cached inventory pages, so a registration can drop them before the next read. */
+  readonly #listPages = new Map<string, Set<string>>();
 
   constructor(options: ResourceClientOptions) {
     this.#transport = options.transport;
@@ -132,7 +135,11 @@ export class ResourceClient {
   }
 
   async invalidate(href: string): Promise<void> {
-    await this.#store.removeResource(this.canonicalHref(href));
+    const key = this.#listKey(href);
+    const pages = this.#listPages.get(key);
+    this.#listPages.delete(key);
+    const keys = new Set([this.canonicalHref(href), key, ...(pages ?? [])]);
+    await Promise.all([...keys].map(page => this.#store.removeResource(page)));
   }
 
   async deviceCapability(href: string): Promise<CsipDeviceCapability> {
@@ -178,7 +185,9 @@ export class ResourceClient {
   }
 
   async endDevices(href: string): Promise<CsipEndDevice[]> {
-    return (await this.#walkList(href, parseEndDeviceList, 'EndDeviceList')).items;
+    const pages = new Set<string>();
+    this.#listPages.set(this.#listKey(href), pages);
+    return (await this.#walkList(href, parseEndDeviceList, 'EndDeviceList', pages)).items;
   }
 
   async functionSetAssignments(href: string): Promise<CsipFunctionSetAssignments[]> {
@@ -208,7 +217,7 @@ export class ResourceClient {
 
   async mirrorUsagePoints(href: string): Promise<CsipMirrorUsagePoint[]> {
     const pages = new Set<string>();
-    this.#mirrorListPages.set(this.#listKey(href), pages);
+    this.#listPages.set(this.#listKey(href), pages);
     return (await this.#walkList(href, parseMirrorUsagePointList, 'MirrorUsagePointList', pages)).items;
   }
 
@@ -229,9 +238,9 @@ export class ResourceClient {
     const requestUrl = this.canonicalHref(listHref);
     let response: CsipResponse;
     try {
-      response = await this.#transport.post(listHref, serializeMirrorUsagePoint(usagePoint, { schemaOrder: true }));
+      response = await this.#request('POST', listHref, serializeMirrorUsagePoint(usagePoint, { schemaOrder: true }));
     } finally {
-      await this.#invalidateMirrorList(listHref);
+      await this.invalidate(listHref);
     }
     if (response.status !== 201) {
       throw new CsipProtocolError(
@@ -257,7 +266,7 @@ export class ResourceClient {
   async postMirrorMeterReading(href: string, meterReading: CsipMirrorMeterReading): Promise<CsipResponse> {
     let response: CsipResponse;
     try {
-      response = await this.#transport.post(href, serializeMirrorMeterReading(meterReading, { schemaOrder: true }));
+      response = await this.#request('POST', href, serializeMirrorMeterReading(meterReading, { schemaOrder: true }));
     } finally {
       await this.#store.removeResource(this.canonicalHref(href));
     }
@@ -276,25 +285,25 @@ export class ResourceClient {
   }
 
   async createEndDevice(listHref: string, lFDI: string): Promise<CsipResponse> {
-    return this.#transport.post(listHref, serializeEndDevice({ lFDI }));
+    return this.#request('POST', listHref, serializeEndDevice({ lFDI }));
   }
 
   async deleteEndDevice(href: string): Promise<CsipResponse> {
-    return this.#transport.request('DELETE', href);
+    return this.#request('DELETE', href);
   }
 
   async postControlResponse(href: string, response: CsipDerControlResponse): Promise<CsipResponse> {
-    return this.#transport.post(href, serializeDERControlResponse(response));
+    return this.#request('POST', href, serializeDERControlResponse(response));
   }
 
   async postMirrorUsagePoint(href: string, usagePoint: CsipMirrorUsagePoint): Promise<CsipResponse> {
-    return this.#transport.post(href, serializeMirrorUsagePoint(usagePoint));
+    return this.#request('POST', href, serializeMirrorUsagePoint(usagePoint));
   }
 
   async putDerStatus(href: string, status: CsipDerStatus, options: DerStatusOptions = {}): Promise<CsipResponse> {
     let response: CsipResponse;
     try {
-      response = await this.#transport.put(href, serializeDERStatus(status, options));
+      response = await this.#request('PUT', href, serializeDERStatus(status, options));
     } finally {
       await this.#store.removeResource(this.canonicalHref(href));
     }
@@ -309,49 +318,77 @@ export class ResourceClient {
   }
 
   async putDerCapability(href: string, capability: CsipDerCapability): Promise<CsipResponse> {
-    return this.#transport.put(href, serializeDERCapability(capability));
+    return this.#request('PUT', href, serializeDERCapability(capability));
+  }
+
+  async #request(method: 'GET' | 'POST' | 'PUT' | 'DELETE', href: string, body?: string, etag?: string) {
+    this.canonicalHref(href);
+    const transport = this.#transport;
+    const result = await withRequestDeadline(method, href, transport.timeoutMs ?? DEFAULT_TIMEOUT_MS, signal => {
+      if (method === 'POST') return transport.post(href, body!, signal);
+      if (method === 'PUT') return transport.put(href, body!, signal);
+      return transport.request(method, href, { signal, ...(etag ? { headers: { 'if-none-match': etag } } : {}) });
+    });
+    if (method === 'GET' && result.status === 304) return result;
+    if (!(result.status >= 200 && result.status < 300)) {
+      throw new CsipProtocolError(`${method} ${href} failed with status ${result.status}`, result.status,
+        result.body, headerValue(result.headers, 'content-type'));
+    }
+    return result;
   }
 
   async #read<T>(href: string, parser: (xml: string) => T): Promise<T> {
     const canonical = this.canonicalHref(href);
     const cached = await this.#store.loadResource(canonical);
-    const response = await this.#transport.request('GET', href, {
-      ...(cached ? { headers: { 'if-none-match': cached.etag } } : {}),
-    });
+    const response = await this.#request('GET', href, undefined, cached?.etag);
     let body: string;
     if (response.status === 304) {
       if (!cached) throw new CsipDiscoveryError(`received 304 without a cached representation for ${canonical}`);
       body = cached.body;
     } else {
       body = response.body;
-      const etag = response.headers.etag;
-      if (etag) await this.#store.saveResource(canonical, { etag, body });
     }
+    let parsed: T;
     try {
-      return parser(body);
+      parsed = parser(body);
     } catch (error) {
+      if (cached) await this.#store.removeResource(canonical);
+      // Older stores may already contain an unparseable page. Retry once without its ETag.
+      if (response.status === 304) return this.#read(href, parser);
       throw new CsipDiscoveryError(`invalid CSIP resource at ${canonical}: ${String((error as Error).message ?? error)}`);
     }
-  }
-
-  async #invalidateMirrorList(listHref: string): Promise<void> {
-    const key = this.#listKey(listHref);
-    const pages = this.#mirrorListPages.get(key) ?? new Set<string>();
-    this.#mirrorListPages.delete(key);
-    await Promise.all([...new Set([key, ...pages])].map((page) => this.#store.removeResource(page)));
+    const etag = response.headers.etag;
+    if (response.status !== 304 && etag) await this.#store.saveResource(canonical, { etag, body });
+    return parsed;
   }
 
   #listKey(href: string): string {
     return this.canonicalHref(this.#initialListHref(href));
   }
 
-  async #walkList<T>(
+  async #walkList<T extends { href?: string; mRID?: string; lFDI?: string }>(
     initialHref: string,
     parser: ListParser<T>,
     label: string,
     pages?: Set<string>,
   ): Promise<DiscoveredList<T>> {
     const visited = new Set<string>();
+    try {
+      return await this.#readPages(initialHref, parser, label, visited, pages);
+    } catch (error) {
+      await Promise.all([...visited].map(key => this.#store.removeResource(key)));
+      throw error;
+    }
+  }
+
+  async #readPages<T extends { href?: string; mRID?: string; lFDI?: string }>(
+    initialHref: string,
+    parser: ListParser<T>,
+    label: string,
+    visited: Set<string>,
+    pages?: Set<string>,
+  ): Promise<DiscoveredList<T>> {
+    const identities = new Set<string>();
     const items: T[] = [];
     let expectedTotal: number | undefined;
     let pollRate: number | undefined;
@@ -375,24 +412,42 @@ export class ResourceClient {
         }
         pollRate = page.pollRate;
       }
-      expectedTotal ??= page.all;
+      if (!page.allOmitted) expectedTotal ??= page.all;
       if (page.all > this.#maxItems) {
         throw new CsipDiscoveryError(`${label} exceeded the ${this.#maxItems}-item limit`);
       }
-      if (page.all !== expectedTotal) {
+      if (!page.allOmitted && page.all !== expectedTotal) {
         throw new CsipDiscoveryError(`${label} all metadata changed between pages`);
       }
       if (page.results !== page.items.length) {
         throw new CsipDiscoveryError(`${label} results metadata does not match its item count`);
       }
+      if (visited.size > 1 || page.nextHref || page.items.length < page.all) {
+        for (const item of page.items) {
+          const id = item.lFDI === undefined ? item.mRID ?? item.href : tryNormalizeLfdi(item.lFDI);
+          if (!id) continue;
+          if (identities.has(id)) throw new CsipDiscoveryError(`${label} repeated an item during pagination`);
+          identities.add(id);
+        }
+      }
       items.push(...page.items);
       if (items.length > this.#maxItems) {
         throw new CsipDiscoveryError(`${label} exceeded the ${this.#maxItems}-item limit`);
       }
-      if (items.length > page.all) {
+      if (expectedTotal !== undefined && items.length > expectedTotal) {
         throw new CsipDiscoveryError(`${label} returned more items than its all metadata`);
       }
+      if (items.length === expectedTotal) break;
+      if (!page.items.length) {
+        if (page.nextHref) throw new CsipDiscoveryError(`${label} has an empty continuation page`);
+        break;
+      }
       href = page.nextHref;
+      if (!href && expectedTotal !== undefined) {
+        const next = new URL(this.#listKey(initialHref));
+        next.searchParams.set('s', String(items.length));
+        href = next.pathname + next.search;
+      }
     }
     if (expectedTotal !== undefined && items.length !== expectedTotal) {
       throw new CsipDiscoveryError(`${label} ended after ${items.length} of ${expectedTotal} advertised items`);

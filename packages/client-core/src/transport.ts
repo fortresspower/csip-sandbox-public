@@ -3,6 +3,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { BlockList, isIP, type LookupFunction } from 'node:net';
 import type { LookupAddress } from 'node:dns';
+import { withRequestDeadline } from './request-deadline.js';
 import { aggregatorLfdiFromCertificate } from './identity.js';
 import {
   CsipAuthenticationError,
@@ -278,10 +279,12 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
   async function requestOnce(
     method: 'GET' | 'POST' | 'PUT' | 'DELETE',
     href: string,
-    requestOptions: CsipRequestOptions = {},
+    requestOptions: CsipRequestOptions,
+    onResponse: () => void,
   ): Promise<CsipResponse> {
     const target = targetUrl(href);
     const resolved = await checkedAddress(target.hostname);
+    requestOptions.signal?.throwIfAborted();
     const headers: Record<string, string> = {
       accept: SEP_XML,
       ...requestOptions.headers,
@@ -292,13 +295,6 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
     }
 
     return new Promise<CsipResponse>((resolve, reject) => {
-      let settled = false;
-      const finish = (callback: () => void): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(deadline);
-        callback();
-      };
       const lookup: LookupFunction = (_hostname, lookupOptions, callback) => {
         if (lookupOptions.all) {
           callback(null, [{ address: resolved.address, family: resolved.family }]);
@@ -309,18 +305,20 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
       const requestFn = target.protocol === 'https:' ? https.request : http.request;
       const req = requestFn(target, {
         method,
+        signal: requestOptions.signal,
         headers,
-        timeout: timeoutMs,
         lookup,
         ...(httpsAgent ? { agent: httpsAgent } : {}),
       }, (response) => {
+        if (requestOptions.signal?.aborted) return response.destroy();
+        onResponse();
         const chunks: Buffer[] = [];
         let receivedBytes = 0;
         response.on('data', (chunk: Buffer) => {
           receivedBytes += chunk.byteLength;
           if (receivedBytes > maxResponseBytes) {
             const error = new CsipResponseTooLargeError(method, target.href, maxResponseBytes);
-            finish(() => reject(error));
+            reject(error);
             response.destroy();
             req.destroy();
             return;
@@ -332,39 +330,32 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
           const status = response.statusCode ?? 0;
           const headersOut = responseHeaders(response.headers);
           const contentType = headersOut['content-type'];
-          finish(() => {
-            if (status >= 300 && status < 400 && status !== 304) {
-              reject(new CsipProtocolError(
-                `redirects are not allowed for CSIP requests${headersOut.location ? `: ${headersOut.location}` : ''}`,
-                status,
-                body,
-                contentType,
-              ));
-            } else if (status === 401 || status === 403) {
-              reject(new CsipAuthorizationError(method, target.href, status, body, contentType));
-            } else if (status === 408) {
-              reject(new CsipTimeoutError(method, target.href, timeoutMs, status, body, contentType));
-            } else if (status === 429 || status >= 500) {
-              reject(new CsipRetryableServerError(method, target.href, status, body, undefined, contentType));
-            } else if (status >= 400) {
-              reject(new CsipProtocolError(`${method} ${target.href} failed with status ${status}`, status, body, contentType));
-            } else {
-              resolve({ status, headers: headersOut, body });
-            }
-          });
+          if (status >= 300 && status < 400 && status !== 304) {
+            reject(new CsipProtocolError(
+              `redirects are not allowed for CSIP requests${headersOut.location ? `: ${headersOut.location}` : ''}`,
+              status,
+              body,
+              contentType,
+            ));
+          } else if (status === 401 || status === 403) {
+            reject(new CsipAuthorizationError(method, target.href, status, body, contentType));
+          } else if (status === 408) {
+            reject(new CsipTimeoutError(method, target.href, timeoutMs, status, body, contentType));
+          } else if (status === 429 || status >= 500) {
+            reject(new CsipRetryableServerError(method, target.href, status, body, undefined, contentType));
+          } else if (status >= 400) {
+            reject(new CsipProtocolError(`${method} ${target.href} failed with status ${status}`, status, body, contentType));
+          } else {
+            resolve({ status, headers: headersOut, body });
+          }
         });
-        response.on('error', (error) => finish(() => reject(
+        response.on('error', (error) => reject(
           mapRequestError(error, method, target.href, target.protocol === 'https:'),
-        )));
+        ));
       });
-      const deadline = setTimeout(
-        () => req.destroy(new CsipTimeoutError(method, target.href, timeoutMs)),
-        timeoutMs,
-      );
-      req.on('timeout', () => req.destroy(new CsipTimeoutError(method, target.href, timeoutMs)));
-      req.on('error', (error) => finish(() => reject(
+      req.on('error', (error) => reject(
         mapRequestError(error, method, target.href, target.protocol === 'https:'),
-      )));
+      ));
       if (requestOptions.body !== undefined) req.write(requestOptions.body);
       req.end();
     });
@@ -384,13 +375,17 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
       throw new CsipCircuitOpenError(0);
     }
     if (isHalfOpenProbe) halfOpenProbeInFlight = true;
+    let answered = false;
     try {
-      const response = await requestOnce(method, href, requestOptions);
-      retryableFailures = 0;
-      circuitOpenUntil = 0;
-      return response;
+      return await withRequestDeadline(method, href, timeoutMs, signal =>
+        requestOnce(method, href, { ...requestOptions, signal }, () => {
+          answered = true;
+          retryableFailures = 0;
+          circuitOpenUntil = 0;
+        }), requestOptions.signal);
     } catch (error) {
-      if (error instanceof CsipError && error.retryable) {
+      if (!answered && (error instanceof CsipAuthenticationError || error instanceof CsipTimeoutError
+        || error instanceof CsipRetryableServerError)) {
         retryableFailures += 1;
         if (retryableFailures >= circuitFailureThreshold) {
           circuitOpenUntil = Date.now() + circuitResetTimeoutMs;
@@ -403,12 +398,12 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
   }
 
   return {
-    origin,
+    origin, timeoutMs,
     ...(aggregatorLfdi !== undefined ? { aggregatorLfdi } : {}),
     request,
     get: (href) => request('GET', href),
-    post: (href, body) => request('POST', href, { body }),
-    put: (href, body) => request('PUT', href, { body }),
+    post: (href, body, signal) => request('POST', href, { body, signal }),
+    put: (href, body, signal) => request('PUT', href, { body, signal }),
     close: () => httpsAgent?.destroy(),
   };
 }

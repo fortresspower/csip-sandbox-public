@@ -9,6 +9,7 @@ import {
   type AssignmentSnapshot,
   type ControlIntent,
   type StoredResponseEffect,
+  type StoredControl,
 } from '../src/index.js';
 import { controlXml, MemoryTransport } from './control-helpers.js';
 
@@ -31,9 +32,9 @@ describe('control lifecycle responses', () => {
         this.reads += 1;
         return ids.map(() => undefined);
       }
-      override async saveResponseEffects(effects: readonly StoredResponseEffect[]) {
+      override async completeControlAdmission(order: StoredControl, effects: readonly StoredResponseEffect[]) {
         this.writes += 1;
-        return super.saveResponseEffects(effects);
+        return super.completeControlAdmission(order, effects);
       }
     }
     const store = new BatchStore();
@@ -45,6 +46,8 @@ describe('control lifecycle responses', () => {
       control: { opModFixedW: -500 },
     };
 
+    await store.saveControl({ internalEventId: intent.internalEventId, intent, lastStatus: 0,
+      materialFingerprint: 'test', admissionState: 'accepted', finalStatusByLFDI: {} });
     expect(await queueControlResponse(store, intent, 252, 2)).toBe(lFDIs.length);
     expect({ reads: store.reads, writes: store.writes }).toEqual({ reads: 1, writes: 1 });
     expect(await store.listPendingResponses()).toHaveLength(lFDIs.length);
@@ -106,7 +109,7 @@ describe('control lifecycle responses', () => {
     }
     const store = new CountingStore();
     const resources = new ResourceClient({ transport, store });
-    const [intent] = (await new ControlPoller({ connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
+    const [intent] = (await new ControlPoller({ now: () => 250, connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
     const lifecycle = new LifecycleResponder({ resources, store });
     expect(await lifecycle.recordOutcome(intent.internalEventId, 'started')).toBe(0);
     expect(store.responseWrites, 'an empty response set must not write durable state').toBe(0);
@@ -127,7 +130,8 @@ describe('control lifecycle responses', () => {
     };
     const store = new MemorySessionStore();
     const resources = new ResourceClient({ transport, store });
-    const [intent] = (await new ControlPoller({ connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
+    const [intent] = (await new ControlPoller({ now: () => 250, connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
+    await store.saveControl({ ...(await store.loadControl(intent.internalEventId))!, admissionState: 'accepted' });
     const lifecycle = new LifecycleResponder({ resources, store });
 
     expect(await lifecycle.recordOutcome(intent.internalEventId, 'completed', DEVICE_ALPHA)).toBe(1);
@@ -147,7 +151,8 @@ describe('control lifecycle responses', () => {
     };
     const store = new MemorySessionStore();
     const resources = new ResourceClient({ transport, store });
-    const [intent] = (await new ControlPoller({ connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
+    const [intent] = (await new ControlPoller({ now: () => 250, connectionId: 'partner-a', resources, store }).poll(snapshot)).intents;
+    await store.saveControl({ ...(await store.loadControl(intent.internalEventId))!, admissionState: 'accepted' });
     const lifecycle = new LifecycleResponder({ resources, store });
 
     expect(await lifecycle.recordOutcome(intent.internalEventId, 'declined', DEVICE_ALPHA)).toBe(1);

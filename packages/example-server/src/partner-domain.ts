@@ -316,7 +316,7 @@ export class PartnerDomain {
     return program ? controls.filter(control => belongsToProgram(control, program)) : controls;
   }
 
-  /** Grid events expire on the wire. Legacy fixed watts retain their original history-based visibility. */
+  /** Grid events expire on the wire. Fixed-power events retain their original history-based visibility. */
   async publishedControls(connectionId: string, program: string | ProgramRecord): Promise<ControlRecord[]> {
     const now = this.#now();
     return (await this.controls(connectionId, program))
@@ -435,18 +435,28 @@ export class PartnerDomain {
     return (await this.mirrors(connectionId)).find((mirror) => mirror.token === token);
   }
 
-  /** Stores the latest Reading of one registered MirrorMeterReading; its identity and ReadingType must match. */
-  async updateMirrorReading(mirror: MirrorRecord, meterReading: MirrorMeterReading): Promise<MirrorRecord> {
-    const index = mirror.readings.findIndex(({ mRID }) => mRID === meterReading.mRID);
-    if (index < 0) throw Object.assign(new Error('MirrorMeterReading mRID is not registered on this MirrorUsagePoint'), { status: 422 });
-    const registered = mirror.readings[index].ReadingType;
-    const posted = meterReading.ReadingType;
-    if (posted.uom !== registered.uom
-      || (posted.powerOfTenMultiplier ?? 0) !== (registered.powerOfTenMultiplier ?? 0)
-      || (posted.phase ?? 0) !== (registered.phase ?? 0)) {
-      throw Object.assign(new Error('MirrorMeterReading ReadingType does not match its registration'), { status: 422 });
+  updateMirrorReading(mirror: MirrorRecord, meterReading: MirrorMeterReading): Promise<MirrorRecord> {
+    return this.updateMirrorReadings(mirror, [meterReading]);
+  }
+
+  /** Validate the entire batch against the registration before making one durable write. */
+  async updateMirrorReadings(mirror: MirrorRecord, batch: MirrorMeterReading[]): Promise<MirrorRecord> {
+    const readings = [...mirror.readings];
+    const indices = new Map(readings.map((reading, i) => [reading.mRID, i]));
+    for (const meterReading of batch) {
+      const index = indices.get(meterReading.mRID);
+      if (index === undefined) {
+        throw Object.assign(new Error('MirrorMeterReading mRID is not registered on this MirrorUsagePoint'), { status: 422 });
+      }
+      const registered = readings[index].ReadingType;
+      const posted = meterReading.ReadingType;
+      if (posted.uom !== registered.uom
+        || (posted.powerOfTenMultiplier ?? 0) !== (registered.powerOfTenMultiplier ?? 0)
+        || (posted.phase ?? 0) !== (registered.phase ?? 0)) {
+        throw Object.assign(new Error('MirrorMeterReading ReadingType does not match its registration'), { status: 422 });
+      }
+      readings[index] = { ...readings[index], latest: meterReading.Reading };
     }
-    const readings = mirror.readings.map((reading, position) => position === index ? { ...reading, latest: meterReading.Reading } : reading);
     const updated: MirrorRecord = { ...mirror, readings, updatedAt: this.#now() };
     await this.#persistence.put(updated);
     return updated;

@@ -1,5 +1,7 @@
+import { indexEndDevices } from './device-inventory.js';
+import { latestControlEnd } from './control-state.js';
 import { CsipDiscoveryError, ResourceClient, type EndDeviceFleetSnapshot } from './resource-client.js';
-import { isCanonicalLfdi, tryNormalizeLfdi } from './identity.js';
+import { isCanonicalLfdi } from './identity.js';
 import {
   controlAdmissionState,
   type AssignedProgram,
@@ -32,6 +34,12 @@ export interface AssignmentReconcileOptions extends CsipWorkOptions {
 }
 
 export const DEFAULT_MAX_ASSIGNMENT_RESOURCES = 500_000;
+
+function previousPrograms(snapshot?: AssignmentSnapshot): Record<string, string[]> {
+  return snapshot?.lastProgramsByLFDI ?? Object.fromEntries((snapshot?.devices ?? []).map(device => [
+    device.lFDI, device.lastProgramMrids ?? device.programs.map(program => program.mRID),
+  ]));
+}
 
 export class AssignmentDiscovery {
   readonly #resources: ResourceClient;
@@ -75,7 +83,8 @@ export class AssignmentDiscovery {
       return snapshot;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      await this.#store.saveAssignmentSnapshot({ valid: false, devices: [], error: message });
+      const lastProgramsByLFDI = previousPrograms(await this.#store.loadAssignmentSnapshot());
+      await this.#store.saveAssignmentSnapshot({ valid: false, devices: [], error: message, lastProgramsByLFDI });
       if (error instanceof CsipDiscoveryError) throw error;
       throw new CsipDiscoveryError(`assignment discovery failed closed: ${message}`);
     }
@@ -98,10 +107,11 @@ export class AssignmentDiscovery {
     }
     const assignmentReadLFDIs = new Set(eligibleLFDIs);
     const now = this.#now();
-    for (const control of await this.#store.listControls()) {
+    const controls = await this.#store.listControls();
+    for (const control of controls) {
       const admissionState = controlAdmissionState(control);
       const active = control.lastStatus === 0 || control.lastStatus === 1;
-      const end = control.intent.interval.start + control.intent.interval.duration;
+      const end = latestControlEnd(control.intent);
       if ((admissionState !== 'accepted' && admissionState !== 'uncertain') || !active || now >= end) continue;
       for (const lFDI of control.intent.assignedLFDIs) {
         if (knownLFDIs.has(lFDI)) assignmentReadLFDIs.add(lFDI);
@@ -121,18 +131,12 @@ export class AssignmentDiscovery {
       : await this.#resources.endDeviceFleet(deviceCapabilityHref);
     const endDevices = fleet.endDevices;
     consume(endDevices.length);
-    const seen = new Set<string>();
-    const selectedDevices: Array<{ device: (typeof endDevices)[number]; lFDI: string }> = [];
-    for (const device of endDevices) {
-      const normalized = tryNormalizeLfdi(device.lFDI);
-      if (normalized === undefined) throw new CsipDiscoveryError(`EndDeviceList contains invalid LFDI ${device.lFDI}`);
-      if (seen.has(normalized)) throw new CsipDiscoveryError(`EndDeviceList contains duplicate LFDI ${device.lFDI}`);
-      seen.add(normalized);
-      if (!knownLFDIs.has(normalized)) {
-        if (this.#aggregatorLfdi !== undefined && normalized === this.#aggregatorLfdi) continue;
-        throw new CsipDiscoveryError(`EndDeviceList contains unknown LFDI ${device.lFDI}`);
-      }
-      selectedDevices.push({ device, lFDI: normalized });
+    const unknownLFDIs: string[] = [];
+    const { byLfdi, invalidLFDIs, classify } = indexEndDevices(this.#resources, endDevices);
+    const selectedDevices = [];
+    for (const lFDI of byLfdi.keys()) {
+      if (knownLFDIs.has(lFDI)) selectedDevices.push(lFDI);
+      else if (lFDI !== this.#aggregatorLfdi) unknownLFDIs.push(lFDI);
     }
 
     const assignmentReads = new Map<string, Promise<Awaited<ReturnType<ResourceClient['functionSetAssignments']>>>>();
@@ -162,38 +166,43 @@ export class AssignmentDiscovery {
       return pending;
     };
 
-    const devices = await mapConcurrent(selectedDevices, this.#concurrency, async ({ device, lFDI }): Promise<DeviceAssignment> => {
+    const devices = await mapConcurrent(selectedDevices, this.#concurrency, async (lFDI): Promise<DeviceAssignment> => {
       throwIfAborted(options.signal);
-      if (device.href) this.#resources.canonicalHref(device.href);
+      const device = classify(lFDI);
+      if (typeof device === 'string') return { lFDI, programs: [], unresolved: device };
       const programs: AssignedProgram[] = [];
-      if (assignmentReadLFDIs.has(lFDI) && device.FunctionSetAssignmentsListLink) {
-        const assignments = await readAssignments(device.FunctionSetAssignmentsListLink);
-        for (const assignment of assignments) {
-          throwIfAborted(options.signal);
-          if (assignment.href) this.#resources.canonicalHref(assignment.href);
-          if (!assignment.DERProgramListLink) {
-            throw new CsipDiscoveryError(`FunctionSetAssignments ${assignment.mRID} has no DERProgramListLink`);
-          }
-          const assignedPrograms = await readPrograms(assignment.DERProgramListLink);
-          for (const program of assignedPrograms) {
-            if (program.href) this.#resources.canonicalHref(program.href);
-            if (!program.DERControlListLink) {
-              throw new CsipDiscoveryError(`DERProgram ${program.mRID} has no DERControlListLink`);
+      try {
+        if (assignmentReadLFDIs.has(lFDI) && device.FunctionSetAssignmentsListLink) {
+          const assignments = await readAssignments(device.FunctionSetAssignmentsListLink);
+          for (const assignment of assignments) {
+            throwIfAborted(options.signal);
+            if (assignment.href) this.#resources.canonicalHref(assignment.href);
+            if (!assignment.DERProgramListLink) continue;
+            const assignedPrograms = await readPrograms(assignment.DERProgramListLink);
+            for (const program of assignedPrograms) {
+              if (!Number.isSafeInteger(program.primacy) || program.primacy < 0 || program.primacy > 255) {
+                throw new CsipDiscoveryError(`DERProgram ${program.mRID} has invalid primacy`);
+              }
+              if (program.href) this.#resources.canonicalHref(program.href);
+              if (program.DERControlListLink) this.#resources.canonicalHref(program.DERControlListLink);
+              if (program.DefaultDERControlLink) this.#resources.canonicalHref(program.DefaultDERControlLink);
+              programs.push({
+                ...(program.DefaultDERControlLink ? { defaultControlHref: program.DefaultDERControlLink } : {}),
+                mRID: program.mRID,
+                ...(program.href ? { href: program.href } : {}),
+                primacy: program.primacy,
+                controlListHref: program.DERControlListLink ?? '',
+                ...(program.listPollRate !== undefined ? { listPollRate: program.listPollRate } : {}),
+                functionSetAssignmentMrid: assignment.mRID,
+                ...(assignment.href ? { functionSetAssignmentHref: assignment.href } : {}),
+              });
             }
-            this.#resources.canonicalHref(program.DERControlListLink);
-            if (program.DefaultDERControlLink) this.#resources.canonicalHref(program.DefaultDERControlLink);
-            programs.push({
-              ...(program.DefaultDERControlLink ? { defaultControlHref: program.DefaultDERControlLink } : {}),
-              mRID: program.mRID,
-              ...(program.href ? { href: program.href } : {}),
-              primacy: program.primacy,
-              controlListHref: program.DERControlListLink,
-              ...(program.listPollRate !== undefined ? { listPollRate: program.listPollRate } : {}),
-              functionSetAssignmentMrid: assignment.mRID,
-              ...(assignment.href ? { functionSetAssignmentHref: assignment.href } : {}),
-            });
           }
         }
+      } catch (error) {
+        throwIfAborted(options.signal);
+        if (resourceCount > this.#maxResources) throw error;
+        return { lFDI, programs: [], unresolved: error instanceof Error ? error.message : String(error) };
       }
       return {
         lFDI,
@@ -201,6 +210,26 @@ export class AssignmentDiscovery {
         programs,
       };
     }, options.signal);
-    return { valid: true, devices };
+    const goneLFDIs: string[] = [];
+    for (const lFDI of knownLFDIs) {
+      if (byLfdi.has(lFDI)) continue;
+      if (classify(lFDI) === 'gone') goneLFDIs.push(lFDI);
+      else devices.push({ lFDI, programs: [], unresolved: 'Unreadable EndDevice identity' });
+    }
+    for (const device of devices) {
+      if (!eligibleLFDIs.has(device.lFDI)) device.eligible = false;
+    }
+    if (devices.some(device => device.unresolved !== undefined)) {
+      const known = previousPrograms(await this.#store.loadAssignmentSnapshot());
+      for (const device of devices) {
+        if (device.unresolved !== undefined) device.lastProgramMrids = known[device.lFDI] ?? [];
+      }
+    }
+    return {
+      valid: true, devices,
+      ...(goneLFDIs.length || controls.length ? { goneLFDIs } : {}),
+      ...(unknownLFDIs.length ? { unknownLFDIs } : {}),
+      ...(invalidLFDIs.length ? { invalidLFDIs } : {}),
+    };
   }
 }

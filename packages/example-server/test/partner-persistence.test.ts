@@ -280,7 +280,7 @@ for (const [name, factory] of [
       expect(cancellation.status).toBe('rejected');
     });
 
-    it('loads legacy watts alongside durable grid settings and preserves cancellation across restarts', async () => {
+    it('loads legacy fixed-power events alongside durable grid settings and preserves cancellation across restarts', async () => {
       const now = () => 100;
       const pair = factory(now);
       const domain = new PartnerDomain({ persistence: pair.first, now });

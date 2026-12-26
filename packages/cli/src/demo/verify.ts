@@ -14,8 +14,8 @@ export const SWAGGER_URL = 'http://localhost:7001/docs';
 export const CLIENT_STATUS_URL = 'http://localhost:7100/status';
 const DISPATCH_URL = 'http://localhost:7001/test/dercontrol';
 
-/** Watts commanded during verification. Negative is charge, per the control sign convention. */
-const VERIFY_WATTS = -3000;
+/** Request charging at 30% of maximum charge rate. */
+const VERIFY_FIXED_W = -3000;
 
 export interface VerifyOptions {
   fetch: typeof globalThis.fetch;
@@ -67,12 +67,12 @@ export async function verifyDemoLoop(options: VerifyOptions): Promise<VerifyOutc
   const dispatch = await fetch(DISPATCH_URL, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ mRID: mrid, opModFixedW: VERIFY_WATTS }),
+    body: JSON.stringify({ mRID: mrid, opModFixedW: VERIFY_FIXED_W }),
   });
   if (!dispatch.ok) {
     return { passed: false, detail: `dispatch was rejected with HTTP ${dispatch.status}` };
   }
-  io.out(`Dispatched opModFixedW=${VERIFY_WATTS} as ${mrid}`);
+  io.out(`Dispatched opModFixedW=${VERIFY_FIXED_W} as ${mrid}`);
 
   const settleStart = io.now().getTime();
   const after = await pollForPower(
@@ -81,10 +81,10 @@ export async function verifyDemoLoop(options: VerifyOptions): Promise<VerifyOutc
     sleep,
     pollIntervalMs,
     settleStart + settleTimeoutMs,
-    (value) => value < 0,
+    (value) => value > 0 && value !== baseline,
   );
 
-  if (after === undefined || after >= 0) {
+  if (after === undefined || after <= 0 || after === baseline) {
     return {
       passed: false,
       detail:

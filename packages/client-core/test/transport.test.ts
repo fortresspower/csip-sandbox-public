@@ -8,6 +8,7 @@ import {
   describe,
   expect,
   it,
+  vi,
 } from 'vitest';
 import {
   createCsipTransport,
@@ -281,12 +282,32 @@ describe('connection-scoped transport', () => {
     await expect(transport.get('/slow')).rejects.toBeInstanceOf(CsipTimeoutError);
   });
 
+  it.each([429, 503, 408])('keeps other resources reachable after HTTP %i', async status => {
+    const requests: string[] = [];
+    const server = http.createServer((request, response) => {
+      requests.push(request.url!);
+      if (request.url === '/healthy') response.end('ok');
+      else response.writeHead(status).end();
+    });
+    servers.push(server);
+    const port = await listen(server);
+    const transport = createCsipTransport({
+      baseUrl: `http://127.0.0.1:${port}`, environment: 'local-test',
+      circuitBreaker: { failureThreshold: 2 },
+    });
+    transports.push(transport);
+    await expect(transport.get('/one')).rejects.toMatchObject({ status });
+    await expect(transport.get('/two')).rejects.toMatchObject({ status });
+    expect((await transport.get('/healthy')).body).toBe('ok');
+    expect(requests).toEqual(['/one', '/two', '/healthy']);
+  });
+
   it('opens a connection-scoped circuit after retryable failures and probes again after cooldown', async () => {
     let available = false;
     let requests = 0;
     const server = http.createServer((_request, response) => {
       requests += 1;
-      if (!available) return response.writeHead(503).end('later');
+      if (!available) return response.destroy();
       response.end('ok');
     });
     servers.push(server);
@@ -295,7 +316,7 @@ describe('connection-scoped transport', () => {
       baseUrl: `http://localhost:${port}`,
       environment: 'local-test',
       resolveDns: async () => ['127.0.0.1'],
-      circuitBreaker: { failureThreshold: 2, resetTimeoutMs: 5 },
+      circuitBreaker: { failureThreshold: 2, resetTimeoutMs: 30_000 },
     });
     transports.push(transport);
 
@@ -305,8 +326,12 @@ describe('connection-scoped transport', () => {
     expect(requests).toBe(2);
 
     available = true;
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect((await transport.get('/healthz')).body).toBe('ok');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000);
+    try {
+      expect((await transport.get('/healthz')).body).toBe('ok');
+    } finally {
+      clock.mockRestore();
+    }
     expect(requests).toBe(3);
   });
 });

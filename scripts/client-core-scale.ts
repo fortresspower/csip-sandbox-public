@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
 import { writeFile } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import {
@@ -14,6 +15,7 @@ import {
   type AssignmentSnapshot,
   type ControlIntent,
   type StoredResponseEffect,
+  type StoredControl,
   type StoredEndDevice,
   type CsipRequestOptions,
   type CsipResponse,
@@ -159,7 +161,7 @@ class ScaleSessionStore extends MemorySessionStore {
     throw new Error('scale response queue used the per-device durable write path');
   }
 
-  override async saveResponseEffects(effects: readonly StoredResponseEffect[]): Promise<void> {
+  override async completeControlAdmission(_control: StoredControl, effects: readonly StoredResponseEffect[]): Promise<void> {
     this.responseBatchWrites += 1;
     this.savedResponseEffects += effects.length;
   }
@@ -242,10 +244,10 @@ async function main(): Promise<void> {
   forceGc();
 
   started = performance.now();
-  let snapshot: unknown = await new AssignmentDiscovery({ resources, store, concurrency: CONTROL_CONCURRENCY })
+  let snapshot: AssignmentSnapshot | undefined = await new AssignmentDiscovery({ resources, store, concurrency: CONTROL_CONCURRENCY })
     .reconcile('/fleet/capability', known, known, { snapshot: fleet });
   phaseMs.assignment = performance.now() - started;
-  assert.equal((snapshot as { devices: unknown[] }).devices.length, SITE_COUNT);
+  assertAssignments(snapshot, SITE_COUNT);
   assert.equal(store.savedAssignmentDevices, SITE_COUNT);
   snapshot = undefined;
   sampleHeap();
@@ -258,6 +260,8 @@ async function main(): Promise<void> {
     creationTime: 1, eventStatus: 0, interval: { start: 1, duration: 60 },
     control: { opModFixedW: -500 },
   };
+  await store.saveControl({ intent: fleetIntent, internalEventId: fleetIntent.internalEventId, lastStatus: 0,
+    admissionState: 'accepted', materialFingerprint: 'scale', finalStatusByLFDI: {} });
   started = performance.now();
   const responseEffects = await queueControlResponse(store, fleetIntent, 252, 2);
   phaseMs.controlResponseQueue = performance.now() - started;
@@ -403,4 +407,13 @@ async function main(): Promise<void> {
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 }
 
-await main();
+export function assertAssignments(snapshot: AssignmentSnapshot, count: number): void {
+  assert.ok(snapshot.valid && !snapshot.unknownLFDIs?.length && !snapshot.invalidLFDIs?.length,
+    'expected a valid inventory containing only known devices');
+  assert.equal(snapshot.devices.length, count);
+  assert.ok(snapshot.devices.every(device => device.unresolved === undefined
+    && device.programs.length === 1 && device.programs[0].mRID === 'shared-program'),
+  'every device must resolve the shared program');
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) await main();
