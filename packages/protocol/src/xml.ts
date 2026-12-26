@@ -927,6 +927,11 @@ export function subscriptionData(xml: string) {
     ? listItems(root, item).map(node => describe(node, item)) : [])];
 }
 
+export function subscriptionOwner(xml: string) {
+  const node = parseRoot(xml, 'Subscription');
+  return { href: requiredString(node, '@_href'), callback: requiredString(node, 'notificationURI') };
+}
+
 export function parseSubscriptions(xml: string) {
   const root = parseRoot(xml, 'SubscriptionList');
   const items = listItems(root, 'Subscription').map(node => ({

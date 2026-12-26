@@ -1,4 +1,4 @@
-import { subscriptionData as readOffers, sfdiFromLfdi as sfdi, parseSubscriptions, serializeSubscription } from '@fortress-csip/protocol';
+import { subscriptionData as readOffers, sfdiFromLfdi as sfdi, parseSubscriptions, subscriptionOwner, serializeSubscription } from '@fortress-csip/protocol';
 import { CsipProtocolError, type CsipTransport } from './types.js';
 import { withRequestDeadline } from './request-deadline.js';
 
@@ -29,9 +29,9 @@ export class SubscriptionClient {
     return uri.href;
   }
 
-  private async send(method: 'GET' | 'POST' | 'DELETE', href: string, body?: string) {
+  private async send(method: 'GET' | 'POST' | 'DELETE', href: string, body?: string, beforeSend?: () => void) {
     const res = await withRequestDeadline(method, href, 3000, signal =>
-      this.transport.request(method, href, { signal, noRedirect: true, body }), this.signal);
+      this.transport.request(method, href, { signal, noRedirect: true, body, beforeSend }), this.signal);
     if (!(method === 'GET' ? res.status === 200 : method === 'POST' ? [201, 204].includes(res.status) : res.status === 204))
       throw new CsipProtocolError('Subscription request failed', res.status);
     return res;
@@ -60,11 +60,11 @@ export class SubscriptionClient {
     return [...members.values()];
   }
 
-  async post({ resource, limit, callback }: SubscriptionRequest) {
+  async post({ resource, limit, callback }: SubscriptionRequest, beforeSend?: () => void) {
     check(resource.startsWith('/') && !subscriptionUrl(resource, this.endpoint).search);
     check(Number.isInteger(limit) && limit >= 0 && limit <= 65535 && /^https:\/\//i.test(callback));
     subscriptionUrl(callback, callback);
-    const res = await this.send('POST', this.endpoint, serializeSubscription(resource, limit, callback));
+    const res = await this.send('POST', this.endpoint, serializeSubscription(resource, limit, callback), beforeSend);
     const locations = Object.entries(res.headers).filter(([key]) => key.toLowerCase() === 'location');
     try {
       check(locations.length === 1);
@@ -72,7 +72,12 @@ export class SubscriptionClient {
     } catch { throw new CsipProtocolError('Unsafe subscription Location', res.status); }
   }
 
-  async remove(location: string) { await this.send('DELETE', this.member(location)); }
+  async remove(location: string, callback: string, beforeSend?: () => void) {
+    const href = this.member(location);
+    const owner = subscriptionOwner((await this.send('GET', href)).body);
+    if (this.member(owner.href) === href && owner.callback === callback)
+      await this.send('DELETE', href, undefined, beforeSend);
+  }
 }
 
 export const subscriptionData = (xml: string) => readOffers(xml);

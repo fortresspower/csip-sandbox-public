@@ -45,11 +45,16 @@ it('POSTs escaped schema children in order and deletes only a member', async () 
     expect(request).toHaveBeenLastCalledWith('POST',origin+'/s',expect.objectContaining({noRedirect:true,
       body:expect.stringMatching(/<subscribedResource>\/devices<[^]*<encoding>0<[^]*<level>\+S1<[^]*<limit>0<[^]*a=b&amp;x=y/)}));
   }
-  request.mockResolvedValueOnce({status:204,body:'',headers:{}});
-  await client().remove(origin+'/s/1');
+  const owner = (callback: string) => ({status:200,headers:{},body:
+    '<Subscription '+ns+' href="/s/1"><notificationURI>'+callback+'</notificationURI></Subscription>'});
+  request.mockResolvedValueOnce(owner('https://other.invalid/callback'));
+  await client().remove(origin+'/s/1', 'https://client.invalid/notice');
+  expect(request).toHaveBeenLastCalledWith('GET',origin+'/s/1',expect.objectContaining({noRedirect:true}));
+  request.mockResolvedValueOnce(owner('https://client.invalid/notice')).mockResolvedValueOnce({status:204,body:'',headers:{}});
+  await client().remove(origin+'/s/1','https://client.invalid/notice');
   expect(request).toHaveBeenLastCalledWith('DELETE',origin+'/s/1',expect.objectContaining({noRedirect:true}));
-  await expect(client().remove('/else')).rejects.toThrow();
-  expect(request).toHaveBeenCalledTimes(3);
+  await expect(client().remove('/else','https://client.invalid/notice')).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(5);
 });
 it('refuses redirect, missing, deceptive, foreign and out-of-collection Locations', async () => {
   const {request,client} = fixture();

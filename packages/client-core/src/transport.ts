@@ -182,6 +182,7 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
     const target = targetUrl(href);
     const resolved = await checkedAddress(target.hostname);
     requestOptions.signal?.throwIfAborted();
+    requestOptions.beforeSend?.();
     const headers: Record<string, string> = {
       accept: SEP_XML,
       ...requestOptions.headers,
@@ -226,7 +227,7 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
           const body = Buffer.concat(chunks).toString('utf8');
           const status = response.statusCode ?? 0;
           const headersOut = responseHeaders(response.headers);
-          if ((response.headersDistinct.location?.length ?? 0) > 1) delete headersOut.location;
+          if (requestOptions.noRedirect && (response.headersDistinct.location?.length ?? 0) > 1) delete headersOut.location;
           const contentType = headersOut['content-type'];
           if (status >= 300 && status < 400 && status !== 304) {
             reject(new CsipProtocolError(
