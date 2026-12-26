@@ -308,7 +308,7 @@ export class TelemetryPublisher {
             locationUses.set(location, (locationUses.get(location) ?? 0) + 1);
             registrations.push({ field, location });
           } catch (error) {
-            const lookup = (error instanceof CsipError && error.retryable)
+            const lookup = mayRepeat(error)
               || (error instanceof CsipProtocolError && (error.status === 204 || error.status === 409));
             if (!lookup) throw error;
             registrations.push({ field, error });
@@ -603,7 +603,7 @@ export class TelemetryPublisher {
           this.#rememberCompleted(job.id);
           return 'sent' as const;
         } catch (error) {
-          if (error instanceof CsipError && error.retryable) {
+          if (mayRepeat(error)) {
             return 'retryable' as const;
           }
           this.#pending.delete(job.id);
@@ -888,6 +888,15 @@ function addResult(target: TelemetryPublishResult, source: TelemetryPublishResul
   target.retryableFailures += source.retryableFailures;
   target.quarantined += source.quarantined;
   target.backpressured += source.backpressured;
+}
+
+/**
+ * A transport can report a write whose result is unknown, or one it never sent because its helper is
+ * unavailable, as not retryable. Telemetry still keeps both like a timeout: every job repeats with its own identity, and a creation is first looked up in the server's list.
+ */
+function mayRepeat(error: unknown): boolean {
+  return error instanceof CsipError
+    && (error.retryable || ['CSIP_WRITE_UNKNOWN', 'CSIP_NATIVE_UNAVAILABLE'].includes(String((error as { code?: unknown }).code)));
 }
 
 function errorMessage(error: unknown): string {

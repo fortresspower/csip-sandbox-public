@@ -8,6 +8,9 @@
       "path": "packages/client-core"
     },
     {
+      "path": "packages/tls-helper"
+    },
+    {
       "path": "packages/client"
     },
     {
