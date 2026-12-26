@@ -178,9 +178,9 @@ export class AssignmentDiscovery {
       try {
         if (assignmentReadLFDIs.has(lFDI) && device.FunctionSetAssignmentsListLink) {
           const assignments = await readAssignments(device.FunctionSetAssignmentsListLink);
+          for (const item of assignments) paths?.push(item.href, item.DERProgramListLink);
           for (const assignment of assignments) {
             throwIfAborted(options.signal);
-            paths?.push(assignment.href, assignment.DERProgramListLink);
             if (assignment.href) this.#resources.canonicalHref(assignment.href);
             if (!assignment.DERProgramListLink) continue;
             const assignedPrograms = await readPrograms(assignment.DERProgramListLink);

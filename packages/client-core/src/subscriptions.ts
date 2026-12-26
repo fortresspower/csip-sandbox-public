@@ -23,6 +23,12 @@ export class SubscriptionClient {
     check(!this.endpoint.includes('?') && new URL(this.endpoint).pathname !== '/');
   }
 
+  private resource(value: string) {
+    // Preserve the exact path, including trailing slash and percent escapes.
+    const absolute = /^(https:\/\/[^/?#]+)(\/.*)$/i.exec(value);
+    return absolute && new URL(absolute[1]).origin === this.transport.origin && !absolute[1].includes('@') ? absolute[2] : value;
+  }
+
   private member(value: string) {
     const uri = subscriptionUrl(value, this.endpoint);
     check(uri.href.startsWith(this.endpoint.replace(/\/?$/, '/')) && uri.pathname.at(-1) !== '/');
@@ -52,7 +58,7 @@ export class SubscriptionClient {
       for (const { href, resource, callback, limit, encoding, level, conditional } of page.items) {
         const location = this.member(href);
         check(!members.has(location) && Number.isInteger(limit) && limit >= 0 && limit <= 65535);
-        members.set(location, { location, resource, callback, limit,
+        members.set(location, { location, resource: this.resource(resource), callback, limit,
           ...(encoding !== 0 || level !== '+S1' || conditional ? { incompatible: true } : {}) });
       }
       check(members.size <= all);
@@ -75,14 +81,15 @@ export class SubscriptionClient {
   async matches(expected: SubscriptionMember) {
     const location = this.member(expected.location);
     const item = parseSubscription((await this.send('GET', location)).body);
-    return this.member(item.href) === location && item.callback === expected.callback && item.resource === expected.resource
+    return this.member(item.href) === location && item.callback === expected.callback && this.resource(item.resource) === this.resource(expected.resource)
       && item.limit === expected.limit && item.encoding === 0 && item.level === '+S1' && !item.conditional;
   }
 
-  async remove(location: string, callback: string, beforeSend?: () => void) {
+  async remove(location: string, callback: string, beforeSend?: () => void, resource?: string) {
     const href = this.member(location);
     const owner = subscriptionOwner((await this.send('GET', href)).body);
-    if (this.member(owner.href) === href && owner.callback === callback)
+    if (this.member(owner.href) === href && owner.callback === callback
+      && (!resource || this.resource(owner.resource ?? '') === resource))
       await this.send('DELETE', href, undefined, beforeSend);
   }
 }

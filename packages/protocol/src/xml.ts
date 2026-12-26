@@ -918,7 +918,7 @@ export function subscriptionData(xml: string) {
   const name = Object.keys(document).find(key => !key.startsWith('?'))!;
   const root = documentRoot(document, name);
   const describe = (node: RawRecord, type: string) => ({
-    type, href: resourceHref(node), marked: ['1', '3'].includes(resourceAttribute(node, 'subscribable') ?? ''),
+    type, href: resourceHref(node), marked: /^\+?0*[13]$/.test(resourceAttribute(node, 'subscribable') ?? ''),
     all: optionalNumber(node, '@_all'), lfdi: optionalString(node, 'lFDI')?.toLowerCase(),
     sfdi: optionalString(node, 'sFDI'), list: linkHref(node, 'SubscriptionListLink'),
   });
@@ -929,7 +929,7 @@ export function subscriptionData(xml: string) {
 
 export function subscriptionOwner(xml: string) {
   const node = parseRoot(xml, 'Subscription');
-  return { href: requiredString(node, '@_href'), callback: requiredString(node, 'notificationURI') };
+  return { href: requiredString(node, '@_href'), callback: requiredString(node, 'notificationURI'), resource: optionalString(node, 'subscribedResource') };
 }
 
 const member = (node: RawRecord) => ({

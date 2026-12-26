@@ -92,3 +92,20 @@ it('verifies the retained member against a fresh read before duplicate removal',
     expect(await client().matches({...proposed, location:origin+'/s/1'})).toBe(body === xml);
   }
 });
+
+it('recognizes exact same-origin references in list and member reads', async () => {
+  for (const ref of [origin+'/devices', origin+'/devices/', 'https://other.invalid/devices']) {
+    const {request,client}=fixture();
+    const body=page(1).replace('/devices',ref).replace('all="2"','all="1"');
+    request.mockResolvedValueOnce({status:200,body,headers:{}});
+    const [entry]=await client().list();
+    expect(entry.resource==='/devices').toBe(ref===origin+'/devices');
+    request.mockResolvedValueOnce({status:200,body:body.replace(/<SubscriptionList[^>]*><Subscription /,'<Subscription '+ns+' ').replace('</SubscriptionList>',''),headers:{}});
+    expect(await client().matches({...proposed,location:origin+'/s/1'})).toBe(ref===origin+'/devices');
+  }
+});
+
+it('reads unsigned decimal markings by value',()=>{
+  for(const mark of ['01','+1','003','2','0x1','1e0'])
+    expect(subscriptionData(`<EndDeviceList ${ns} subscribable="${mark}" all="0" results="0"/>`)[0].marked).toBe(['01','+1','003'].includes(mark));
+});
