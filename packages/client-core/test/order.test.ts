@@ -899,3 +899,34 @@ it('keeps contradictory finals held when the uncertain dispatch turns out reject
   const restarted = new Proxy(store, { get: (target, key) => (target as any)[key].bind(target) });
   expect((await fixture(restarted).session().flushResponses()).held).toEqual(held);
 });
+
+it.each([5, 11, 12] as const)('sends progress %i queued during the receipt before the final', async progress => {
+  const { session, store, resources, statuses } = fixture(undefined, '07');
+  let queued = false;
+  vi.mocked(resources.postControlResponse).mockImplementation(async () => {
+    if (queued) return;
+    queued = true;
+    const [{ intent }] = await store.listControls();
+    await queueControlResponse(store, intent, progress, 251, a);
+    await queueControlResponse(store, intent, 14, 252, a);
+  });
+  await session().runOnce(fleet(a));
+  await session().flushResponses();
+  expect(statuses()).toEqual([1, progress, 14]);
+});
+
+it('answers a recorded departure when the round of the non-admission leaves its device out', async () => {
+  const { session, store, sink, statuses } = fixture();
+  sink.dispatch = async () => { throw Error('offline'); };
+  await session().runOnce(fleet(a, b));
+  sink.reconcile = async () => { throw Error('offline'); };
+  await session().runOnce({ ...fleet(b), goneLFDIs: [a] });
+  const [{ pendingRemovalLFDIs }] = await store.listControls();
+  expect(pendingRemovalLFDIs).toEqual([a]);
+  sink.reconcile = denied;
+  sink.dispatch = vi.fn(accepted);
+  await session().runOnce({ ...fleet(b), unknownLFDIs: [a] });
+  await session().runOnce(fleet(b));
+  expect(vi.mocked(sink.dispatch).mock.calls.map(([intent]) => intent.assignedLFDIs)).toEqual([[b]]);
+  expect(statuses()).toEqual([6]);
+});

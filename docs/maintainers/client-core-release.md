@@ -147,7 +147,8 @@ and `finalStatusByLFDI` on the control, plus `origin`, `attempted` and `discarde
 responses. An empty final map marks a normalized order. A null entry holds a device.
 The first flush checks old records for discarded status 252 on accepted orders.
 A legacy final can be repeated after an uncertain delivery. Silent completion
-missing from old records cannot be reconstructed.
+missing from old records cannot be reconstructed. Finish the open events of a 0.3.x host
+before upgrading it: those records do not show what the host has already settled.
 
 Always use the returned `reconcileFleet` snapshot, including after a 409 when
 `inventoryChanged` is false. Inspect `failures` for unsuccessful creations. Local

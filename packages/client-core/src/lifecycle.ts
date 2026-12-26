@@ -206,7 +206,8 @@ async function prepare(store: SessionStore, order: Order | undefined, group: Sto
   const choice = choices[d];
   if (choice === null) return;
   const ids = new Set([responseId(internalEventId, d, 1), responseId(internalEventId, d, 2), ...group.map(e => e.id)]);
-  if (choice) ids.add(responseId(internalEventId, d, choice));
+  // Progress queued after the flush read its list still goes out before the final.
+  if (choice) for (const status of [5, 11, 12, choice] as const) ids.add(responseId(internalEventId, d, status));
   const effects = await effectsFor(store, [...ids]);
   const final = effects.find(e => e?.response.status === choice);
   let progress: StoredResponseEffect | undefined;

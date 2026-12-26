@@ -145,7 +145,9 @@ export class CsipSession {
           const finished = new Set(order.completedLFDIs);
           for (const d of finished) order.finalStatusByLFDI[d] = null;
           const { canAdmit } = round();
-          const assignedLFDIs = intent.assignedLFDIs.filter(d => canAdmit(d) && !finished.has(d));
+          // A recorded departure is settled even if this round does not include its device.
+          const departing = new Set(order.pendingRemovalLFDIs);
+          const assignedLFDIs = intent.assignedLFDIs.filter(d => (canAdmit(d) || departing.has(d)) && !finished.has(d));
           order.intent = { ...intent, assignedLFDIs };
           order.admissionState = assignedLFDIs.length && now < latestControlEnd(intent) ? 'pending' : 'withdrawn';
           await settle(store, order, now, provisional.filter(e => finished.has(e.response.endDeviceLFDI)));
