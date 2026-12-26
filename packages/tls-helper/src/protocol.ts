@@ -124,6 +124,7 @@ export function answer(method: Method, reply: Reply) {
         if (status !== reply.status || status < 200 || status > 599) return reject(new Error('Unusable HTTP status'));
         const headers = Object.fromEntries(Object.entries(response.headers).map(([name, value]) =>
           [name, Array.isArray(value) ? value.join(', ') : value!]));
+        if ((response.headersDistinct.location?.length ?? 0) > 1) delete headers.location;
         resolve({ status, headers, body: body.toString('utf8', 0, used), tls: reply.tls });
       });
     });

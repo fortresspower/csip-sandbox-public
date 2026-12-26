@@ -19,6 +19,7 @@ import {
 
 export interface AssignmentDiscoveryOptions {
   resources: ResourceClient;
+  onBranch?: (lfdi: string, paths: (string | undefined)[]) => void;
   store: SessionStore;
   /** Overrides resources.aggregatorLfdi with the client certificate's canonical lowercase LFDI. */
   aggregatorLfdi?: string;
@@ -42,6 +43,7 @@ function previousPrograms(snapshot?: AssignmentSnapshot): Record<string, string[
 }
 
 export class AssignmentDiscovery {
+  readonly #onBranch?: AssignmentDiscoveryOptions['onBranch'];
   readonly #resources: ResourceClient;
   readonly #store: SessionStore;
   readonly #aggregatorLfdi?: string;
@@ -50,6 +52,7 @@ export class AssignmentDiscovery {
   readonly #now: () => number;
 
   constructor(options: AssignmentDiscoveryOptions) {
+    this.#onBranch = options.onBranch;
     this.#resources = options.resources;
     this.#store = options.store;
     const aggregatorLfdi = options.aggregatorLfdi ?? options.resources.aggregatorLfdi;
@@ -171,11 +174,13 @@ export class AssignmentDiscovery {
       const device = classify(lFDI);
       if (typeof device === 'string') return { lFDI, programs: [], unresolved: device };
       const programs: AssignedProgram[] = [];
+      const paths = this.#onBranch && [device.href, device.FunctionSetAssignmentsListLink];
       try {
         if (assignmentReadLFDIs.has(lFDI) && device.FunctionSetAssignmentsListLink) {
           const assignments = await readAssignments(device.FunctionSetAssignmentsListLink);
           for (const assignment of assignments) {
             throwIfAborted(options.signal);
+            paths?.push(assignment.href, assignment.DERProgramListLink);
             if (assignment.href) this.#resources.canonicalHref(assignment.href);
             if (!assignment.DERProgramListLink) continue;
             const assignedPrograms = await readPrograms(assignment.DERProgramListLink);
@@ -186,6 +191,7 @@ export class AssignmentDiscovery {
               if (program.href) this.#resources.canonicalHref(program.href);
               if (program.DERControlListLink) this.#resources.canonicalHref(program.DERControlListLink);
               if (program.DefaultDERControlLink) this.#resources.canonicalHref(program.DefaultDERControlLink);
+              paths?.push(program.href, program.DERControlListLink, program.DefaultDERControlLink);
               programs.push({
                 ...(program.DefaultDERControlLink ? { defaultControlHref: program.DefaultDERControlLink } : {}),
                 mRID: program.mRID,
@@ -204,6 +210,7 @@ export class AssignmentDiscovery {
         if (resourceCount > this.#maxResources) throw error;
         return { lFDI, programs: [], unresolved: error instanceof Error ? error.message : String(error) };
       }
+      if (paths) this.#onBranch?.(lFDI, paths);
       return {
         lFDI,
         ...(device.href ? { href: device.href } : {}),

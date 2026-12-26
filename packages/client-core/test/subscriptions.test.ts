@@ -61,3 +61,20 @@ it('refuses redirect, missing, deceptive, foreign and out-of-collection Location
   request.mockResolvedValueOnce({status:302,body:'',headers:{location:'/s/1'}});
   await expect(client().post(proposed)).rejects.toMatchObject({status:302});
 });
+
+it('preserves a trailing slash for list requests and relative Locations', async () => {
+  const request = vi.fn().mockResolvedValueOnce({ status: 200, body:
+    '<SubscriptionList '+ns+' href="/s/" all="0" results="0"/>', headers: {} })
+    .mockResolvedValueOnce({ status: 201, headers: { location: '1' } });
+  const c = new SubscriptionClient({ origin, request }, '/s/');
+  await c.list();
+  expect(await c.post(proposed)).toEqual(origin+'/s/1');
+  expect(request.mock.calls.map(call => call[1])).toEqual([origin+'/s/?s=0&l=255',origin+'/s/']);
+});
+
+it('returns no partial list past 2000 pages', async () => {
+  let calls = 0;
+  const request = vi.fn(async () => ({status: 200, headers: {}, body: page(++calls).replace('all="2"', 'all="2001"')}));
+  await expect(new SubscriptionClient({ origin, request }, '/s').list()).rejects.toThrow();
+  expect(calls).toBe(2000);
+}, 15000);

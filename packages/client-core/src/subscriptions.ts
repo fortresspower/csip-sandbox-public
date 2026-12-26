@@ -19,13 +19,13 @@ export function subscriptionUrl(value: string, base: string): URL {
 export class SubscriptionClient {
   readonly endpoint: string;
   constructor(private transport: Pick<CsipTransport, 'request' | 'origin'>, href: string, private signal?: AbortSignal) {
-    this.endpoint = subscriptionUrl(href, transport.origin).href.replace(/\/$/, '');
-    check(!this.endpoint.includes('?') && this.endpoint !== transport.origin);
+    this.endpoint = subscriptionUrl(href, transport.origin).href;
+    check(!this.endpoint.includes('?') && new URL(this.endpoint).pathname !== '/');
   }
 
   private member(value: string) {
     const uri = subscriptionUrl(value, this.endpoint);
-    check(uri.href.startsWith(this.endpoint + '/') && uri.pathname.at(-1) !== '/');
+    check(uri.href.startsWith(this.endpoint.replace(/\/?$/, '/')) && uri.pathname.at(-1) !== '/');
     return uri.href;
   }
 
@@ -40,7 +40,9 @@ export class SubscriptionClient {
   async list(): Promise<SubscriptionMember[]> {
     const members = new Map<string, SubscriptionMember>();
     let all: number | undefined;
+    let pages = 0;
     do {
+      check(++pages <= 2000);
       const res = await this.send('GET', this.endpoint + '?s=' + members.size + '&l=255');
       const page = parseSubscriptions(res.body);
       all ??= page.all;
