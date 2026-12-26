@@ -1,4 +1,4 @@
-import { claim, domain, effectsFor, isFinalResponse, markCompleted, members, recover, rememberHolds, responseId, retain, serial, step, type Order } from './control-state.js';
+import { claim, domain, effectsFor, isFinalResponse, markCompleted, members, recover, rememberHolds, responseId, retain, saveHolds, serial, step, type Order } from './control-state.js';
 import { DEFAULT_WORK_CONCURRENCY, mapConcurrent } from './concurrency.js';
 import { CsipDiscoveryError, type ResourceClient } from './resource-client.js';
 import type { ControlIntent } from './controls.js';
@@ -201,8 +201,7 @@ async function prepare(store: SessionStore, order: Order | undefined, group: Sto
   if (choices[d] === undefined && current && admissionState === 'accepted'
     && legacyWithdrawal(group)) {
     await recover(store, order, [d], [6, 7]);
-    await store.saveControl(order);
-    rememberHolds(store, order);
+    await saveHolds(store, order, current => store.saveControl(current));
   }
   const choice = choices[d];
   if (choice === null) return;

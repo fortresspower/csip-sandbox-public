@@ -112,8 +112,7 @@ export function step<T>(store: SessionStore, id: string, run: (order?: Order) =>
           order.admissionState = controlAdmissionState(record);
           order.finalStatusByLFDI = {};
           await recover(store, order, [...record.intent.assignedLFDIs, ...(record.removedLFDIs ?? [])], finals);
-          await store.saveControl(order);
-          rememberHolds(store, order);
+          await saveHolds(store, order, current => store.saveControl(current));
         }
         if (view) view.order = order;
       }
@@ -124,6 +123,16 @@ export function step<T>(store: SessionStore, id: string, run: (order?: Order) =>
       throw error;
     }
   });
+}
+
+/** A save that throws can still have stored a hold, so the next flush scans again. */
+export async function saveHolds(store: SessionStore, order: Order, save: (order: Order) => Promise<void>) {
+  try { await save(order); }
+  catch (error) {
+    domain(store).failures++;
+    throw error;
+  }
+  rememberHolds(store, order);
 }
 
 export function rememberHolds(store: SessionStore, order: Order) {

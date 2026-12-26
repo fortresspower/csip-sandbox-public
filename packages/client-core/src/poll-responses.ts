@@ -1,5 +1,5 @@
 import type { ControlLifecycleUpdate } from './controls.js';
-import { recover, rememberHolds, type Order } from './control-state.js';
+import { recover, saveHolds, type Order } from './control-state.js';
 import { controlResponseEffects } from './lifecycle.js';
 import type { SessionStore, StoredLifecycleEffect, StoredResponseEffect } from './session-store.js';
 
@@ -43,7 +43,6 @@ export async function settle(store: SessionStore, order: Order, now: number, res
     if (!accepted && !order.intent.assignedLFDIs.length) order.admissionState = 'withdrawn';
   }
   delete order.pendingRemovalLFDIs;
-  await store.completeControlAdmission(order, responses, effects);
-  rememberHolds(store, order);
+  await saveHolds(store, order, current => store.completeControlAdmission(current, responses, effects));
   return updates;
 }

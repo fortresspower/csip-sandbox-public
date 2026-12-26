@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import {
-  AssignmentDiscovery, ControlPoller, CsipProtocolError, CsipSession, EndDeviceEnrollment,
+  AssignmentDiscovery, ControlPoller, CsipDiscoveryError, CsipProtocolError, CsipSession, EndDeviceEnrollment,
   MemorySessionStore, ResourceClient, TelemetryPublisher, createCsipTransport, controlResponseEffects, queueControlResponse,
   type AssignmentSnapshot, type ControlIntent, type ControlSink, type SessionStore, type StoredControl, type StoredResponseEffect,
 } from '../src/index.js';
@@ -840,4 +840,25 @@ it.each([false, true])('keeps silent holds without repeated scans after admissio
   for (let i = 0; i < 3; i++) expect((await current.flushResponses()).held).toEqual(held);
   // One poll inventory, plus one recovery scan only after the failed store call.
   expect(scan).toHaveBeenCalledTimes(lost ? 2 : 1);
+});
+
+it.each(['rejected', 'thrown'])('keeps reporting a stored hold after a lost save confirmation (%s)', async kind => {
+  const { store, session } = fixture();
+  await store.completeControlAdmission({
+    ...structuredClone(legacy) as unknown as StoredControl, finalStatusByLFDI: {},
+  }, ([6, 7] as const).map(status => ({
+    id: `${legacy.internalEventId}\0${a}\0${status}`, internalEventId: legacy.internalEventId, href: '/reply', sent: false,
+    response: { createdDateTime: 150, endDeviceLFDI: a, status, subject: legacy.intent.wireMrid },
+  })));
+  const save = store.saveControl.bind(store);
+  vi.spyOn(store, 'saveControl').mockImplementationOnce(order => {
+    const lost = () => { throw new CsipDiscoveryError('lost'); };
+    const saved = save(order);
+    return kind === 'thrown' ? lost() : saved.then(lost);
+  });
+  const current = session();
+  await current.flushResponses();
+  for (let i = 0; i < 2; i++) {
+    expect((await current.flushResponses()).held).toEqual([{ internalEventId: legacy.internalEventId, lFDI: a }]);
+  }
 });
