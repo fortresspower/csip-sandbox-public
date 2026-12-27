@@ -157,6 +157,15 @@ function linkHref(resource: RawRecord, field: string): string | undefined {
   return scalarString(asRecord(raw, field)['@_href'], `${field}.href`, true);
 }
 
+/** For a link no existing reader depends on: an unusable one is left out instead of refusing its parent. */
+function tolerantLinkHref(resource: RawRecord, field: string): string | undefined {
+  try {
+    return linkHref(resource, field);
+  } catch {
+    return undefined;
+  }
+}
+
 function listItems(root: RawRecord, itemName: string): RawRecord[] {
   const raw = root[itemName];
   if (raw === undefined) return [];
@@ -429,12 +438,15 @@ export function parseDERProgramList(
     const href = resourceHref(program);
     const derControlListLink = linkHref(program, 'DERControlListLink');
     const defaultLink = linkHref(program, 'DefaultDERControlLink');
+    // Program lists were readable whatever this link held, so it must not refuse them now.
+    const derCurveListLink = tolerantLinkHref(program, 'DERCurveListLink');
     return {
       ...(href !== undefined ? { href } : {}),
       mRID: requiredString(program, 'mRID'),
       primacy: requiredNumber(program, 'primacy'),
       ...(defaultLink !== undefined ? { DefaultDERControlLink: defaultLink } : {}),
       ...(derControlListLink !== undefined ? { DERControlListLink: derControlListLink } : {}),
+      ...(derCurveListLink !== undefined ? { DERCurveListLink: derCurveListLink } : {}),
     };
   });
   return { ...listMetadata(root, items.length), items };
@@ -523,8 +535,7 @@ export function serializeDERCurve(curve: DERCurve): string {
   });
 }
 
-export function parseDERCurve(xml: string, options: XmlParseOptions = {}): DERCurve {
-  const root = parseRoot(xml, 'DERCurve', options);
+function parseDERCurveRecord(root: RawRecord): DERCurve {
   const points = listItems(root, 'CurveData');
   if (points.length < 1 || points.length > 10) throw new Error('DERCurve requires 1..10 CurveData points');
   return {
@@ -536,6 +547,17 @@ export function parseDERCurve(xml: string, options: XmlParseOptions = {}): DERCu
     curveType: requiredNumber(root, 'curveType'), xMultiplier: requiredNumber(root, 'xMultiplier'),
     yMultiplier: requiredNumber(root, 'yMultiplier'), yRefType: requiredNumber(root, 'yRefType'),
   };
+}
+
+export function parseDERCurve(xml: string, options: XmlParseOptions = {}): DERCurve {
+  return parseDERCurveRecord(parseRoot(xml, 'DERCurve', options));
+}
+
+/** One page of a DERCurveList. Each DERCurve is read as `parseDERCurve` reads a single one. */
+export function parseDERCurveList(xml: string, options: XmlParseOptions = {}): Sep2List<DERCurve> {
+  const root = parseRoot(xml, 'DERCurveList', options);
+  const items = listItems(root, 'DERCurve').map(parseDERCurveRecord);
+  return { ...listMetadata(root, items.length), items };
 }
 
 export function parseDERControlList(

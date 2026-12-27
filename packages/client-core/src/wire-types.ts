@@ -27,6 +27,8 @@ export interface CsipDerProgram {
   primacy: number;
   DERControlListLink?: string;
   DefaultDERControlLink?: string;
+  /** Address of the program's DERCurveList, for `ResourceClient.derCurves()`. Left out when the program has no usable link. */
+  DERCurveListLink?: string;
   listPollRate?: number;
 }
 

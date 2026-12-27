@@ -36,6 +36,8 @@ export interface DERProgram {
   primacy: number;
   DERControlListLink?: string;
   DefaultDERControlLink?: string;
+  /** Address of the program's DERCurveList. Left out when the program has no usable link. */
+  DERCurveListLink?: string;
 }
 
 export interface DERCurve {

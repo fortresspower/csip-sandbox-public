@@ -196,3 +196,15 @@ linked curves. See [Registration and grid settings](../../README.md#registration
 for client responsibilities. HTTP errors can expose `responseContentType`, and HTTP 408
 timeouts now retain the status and response body. Treat response bodies as untrusted data
 and keep them out of diagnostics.
+
+## 0.8.0 release note
+
+Adds `ResourceClient.derCurves(href)`. It reads every `DERCurve` of a `DERCurveList` with the
+paging, ETag store and size limits of the other lists, and reads each curve as `derCurve` does.
+`CsipDerProgram` gains the optional `DERCurveListLink`, which `ResourceClient.derPrograms()`
+returns when the program has a usable link. A link without a usable address is left out and
+does not refuse the program list. Protocol `0.3.0` adds the list reader.
+
+Discovery, the control poller and the stored records are unchanged, and none of them reads the
+curve list. No store migration is required. The method returns the curves only: the
+IEEE 2030.5-2018 `DERCurveList` carries no poll rate, so the caller chooses how often to read it.
