@@ -12,7 +12,7 @@ export type RecordType =
   | 'telemetry'
   | 'evidence'
   | 'mirror'
-  | 'der-status';
+  | DerReportRecord['recordType'];
 
 export interface PersistedRecord {
   connectionId: string;
@@ -104,15 +104,17 @@ export interface MirrorRecord extends PersistedRecord {
   readings: Array<MirrorMeterReadingDefinition & { latest?: Reading }>;
 }
 
-/** The latest DERStatus document for one device; `id` is its LFDI. */
-export interface DerStatusRecord extends PersistedRecord {
-  recordType: 'der-status';
+/** The latest document of each DER resource for one device; `id` is its LFDI. */
+export interface DerReportRecord extends PersistedRecord {
+  recordType: 'der-status' | 'der-availability' | 'der-capability' | 'der-settings';
   xml: string;
 }
 
+export type DerStatusRecord = DerReportRecord & { recordType: 'der-status' };
+
 export type PartnerRecord =
   | MirrorRecord
-  | DerStatusRecord
+  | DerReportRecord
   | ConnectionRecord
   | ConnectionIdentityRecord
   | DeviceRecord

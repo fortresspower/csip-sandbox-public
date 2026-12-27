@@ -1,8 +1,6 @@
 import { Router, type Request, type Response } from 'express';
 import {
-  parseDERCapability,
   parseDERControlResponse,
-  parseDERStatus,
   parseEndDeviceRegistration,
   parseMirrorReadingUpdate,
   parseMirrorUsagePoint,
@@ -14,6 +12,7 @@ import {
   type DERControlBase,
   type ReadingType,
 } from '@fortress-csip/protocol';
+import { derReports } from './der-reports.js';
 import { PartnerDomain, belongsToProgram, isLegacyProgram, opaqueToken } from './partner-domain.js';
 import type { ControlRecord, DeviceRecord, MirrorRecord, ProgramRecord, StoredSetting } from './persistence/port.js';
 
@@ -244,44 +243,32 @@ export function partnerCsipRouter(domain: PartnerDomain, resolveConnection: Conn
   router.get('/r/:deviceToken/ders', route(async (request, response) => {
     const connectionId = await requireConnection(domain, resolveConnection, request);
     const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
-    const item = `<DER href="/sep2/r/${device.token}/der"><DERStatusLink href="/sep2/r/${device.token}/status"/>`
-      + `<DERCapabilityLink href="/sep2/r/${device.token}/capability"/></DER>`;
-    sendXml(response, listDocument(request, 'DERList', [item], 300));
+    const base = `/sep2/r/${device.token}`;
+    const links = derReports.map(({ root, path }) => `<${root}Link href="${base}/${path}"/>`).join('');
+    sendXml(response, listDocument(request, 'DERList', [`<DER href="${base}/der">${links}</DER>`], 300));
   }));
 
-  router.put('/r/:deviceToken/status', route(async (request, response) => {
-    const connectionId = await requireConnection(domain, resolveConnection, request);
-    const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
-    const body = bodyText(request);
-    // Both the legacy and the IEEE 2030.5 encodings are accepted; the document is kept as sent.
-    parseXml('DERStatus', () => {
-      try {
-        return parseDERStatus(body);
-      } catch {
-        return parseDERStatus(body, { encoding: 'standard' });
-      }
-    });
-    await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'der-status', deviceLfdi: device.lFDI, xml: body });
-    await domain.saveDerStatus(connectionId, device.lFDI, body);
-    response.status(204).end();
-  }));
+  for (const { path, root, validate } of derReports) {
+    const category = `der-${path}` as const;
+    const resource = router.route(`/r/:deviceToken/${path}`);
+    resource.put(route(async (request, response) => {
+      const connectionId = await requireConnection(domain, resolveConnection, request);
+      const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
+      const body = bodyText(request);
+      parseXml(root, () => validate(body));
+      await domain.recordExchange({ connectionId, recordType: 'telemetry', category, deviceLfdi: device.lFDI, xml: body });
+      await domain.saveDerReport(connectionId, device.lFDI, category, body);
+      response.status(204).end();
+    }));
 
-  router.get('/r/:deviceToken/status', route(async (request, response) => {
-    const connectionId = await requireConnection(domain, resolveConnection, request);
-    const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
-    const status = await domain.derStatus(connectionId, device.lFDI);
-    if (!status) throw httpError(404, 'DERStatus has not been reported');
-    response.type('application/sep+xml').status(200).send(status);
-  }));
-
-  router.put('/r/:deviceToken/capability', route(async (request, response) => {
-    const connectionId = await requireConnection(domain, resolveConnection, request);
-    const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
-    const body = bodyText(request);
-    parseXml('DERCapability', () => parseDERCapability(body));
-    await domain.recordExchange({ connectionId, recordType: 'telemetry', category: 'der-capability', deviceLfdi: device.lFDI, xml: body });
-    response.status(204).end();
-  }));
+    resource.get(route(async (request, response) => {
+      const connectionId = await requireConnection(domain, resolveConnection, request);
+      const device = await requireDeviceToken(domain, connectionId, request.params.deviceToken);
+      const xml = await domain.derReport(connectionId, device.lFDI, category);
+      if (!xml) throw httpError(404, `${root} has not been reported`);
+      sendXml(response, xml);
+    }));
+  }
 
   return router;
 }

@@ -12,3 +12,4 @@ export * from './lifecycle.js';
 export * from './session.js';
 export * from './telemetry-types.js';
 export * from './telemetry.js';
+export * from './subscriptions.js';

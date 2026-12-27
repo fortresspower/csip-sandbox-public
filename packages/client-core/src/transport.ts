@@ -27,7 +27,7 @@ export const DEFAULT_CIRCUIT_BREAKER_FAILURE_THRESHOLD = 5;
 export const DEFAULT_CIRCUIT_BREAKER_RESET_TIMEOUT_MS = 30_000;
 const SEP_XML = 'application/sep+xml';
 
-function responseHeaders(headers: http.IncomingHttpHeaders): Readonly<Record<string, string>> {
+function responseHeaders(headers: http.IncomingHttpHeaders): Record<string, string> {
   const normalized: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (value !== undefined) normalized[name] = Array.isArray(value) ? value.join(', ') : value;
@@ -182,6 +182,7 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
     const target = targetUrl(href);
     const resolved = await checkedAddress(target.hostname);
     requestOptions.signal?.throwIfAborted();
+    requestOptions.beforeSend?.();
     const headers: Record<string, string> = {
       accept: SEP_XML,
       ...requestOptions.headers,
@@ -226,6 +227,7 @@ export function createCsipTransport(options: CsipTransportOptions): CsipTranspor
           const body = Buffer.concat(chunks).toString('utf8');
           const status = response.statusCode ?? 0;
           const headersOut = responseHeaders(response.headers);
+          if (requestOptions.noRedirect && (response.headersDistinct.location?.length ?? 0) > 1) delete headersOut.location;
           const contentType = headersOut['content-type'];
           if (status >= 300 && status < 400 && status !== 304) {
             reject(new CsipProtocolError(

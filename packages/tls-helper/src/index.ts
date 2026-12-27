@@ -217,13 +217,14 @@ export function createCsipTransport(options: NativeOptions): NativeTransport {
           throw new CsipAuthenticationError('Client certificate is outside its validity period');
         }
         if (performance.now() >= now + timeoutMs) throw new CsipTimeoutError(method, href, timeoutMs);
+        opts.beforeSend?.();
         const earlier = track.sent;
         const reply = await supervisor.send(lane, { method, url, address: pin, ieee, headers, body, key, certificate,
           roots, deadline: now + timeoutMs, timeoutMs, limit, track }, signal);
         track.sent = earlier || reply.sent;
         if (reply.code) throw failure(reply, method, url.href, timeoutMs, limit, ieee);
         // The deadline, a cancel and close also end the reading, so that the place is always given back.
-        const response = await interruptible(() => answer(method, reply), signal).then(good => {
+        const response = await interruptible(() => answer(method, reply, opts.noRedirect), signal).then(good => {
           reply.settle(true);
           return good;
         }, cause => {
@@ -235,7 +236,7 @@ export function createCsipTransport(options: NativeOptions): NativeTransport {
         until = failures = 0;
         const { status, headers: received, body: result } = response;
         if (status < 300 || status >= 400 || status === 304) return response;
-        if (method !== 'GET' || ![301, 302].includes(status) || !received.location) {
+        if (opts.noRedirect || method !== 'GET' || ![301, 302].includes(status) || !received.location) {
           throw new CsipProtocolError('Redirect refused', status, result, received['content-type']);
         }
         url = checkedUrl(received.location, url);

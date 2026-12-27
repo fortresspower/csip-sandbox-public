@@ -65,6 +65,7 @@
       "put": {
         "tags": ["IEEE 2030.5"],
         "summary": "Put a DERStatus document",
+        "description": "On the separate connection-scoped server, GET /sep2/r/{deviceToken}/ders advertises GET and PUT links for availability, capability, settings and status under /sep2/r/{deviceToken}/. Availability, capability and settings use IEEE 2030.5-2018 (urn:ieee:std:2030.5:ns). Capability also accepts the client’s scalar ratings in a separate document. GET returns the latest accepted XML or 404 before the first report.",
         "requestBody": { "required": true, "content": { "application/sep+xml": { "schema": { "type": "string" }, "example": "<?xml version=\"1.0\"?><DERStatus xmlns=\"urn:ieee:std:2030.5:ns\"><readingTime>0</readingTime><stateOfChargeStatus><value>5500</value></stateOfChargeStatus></DERStatus>" } } },
         "responses": { "204": { "description": "No Content (stored)" } }
       }

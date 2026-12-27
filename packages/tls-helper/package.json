@@ -1,6 +1,6 @@
 {
   "name": "csip-tls-helper",
-  "version": "0.7.2",
+  "version": "0.7.4",
   "private": true,
   "type": "module",
   "exports": { ".": "./src/index.ts" }

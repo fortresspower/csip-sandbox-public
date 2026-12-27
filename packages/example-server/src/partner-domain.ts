@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { MirrorMeterReading, MirrorUsagePoint } from '@fortress-csip/protocol';
+import { derReports } from './der-reports.js';
 import { checkedSetting, checkGridMrid, type EventSetting, type GridSetting } from './grid-settings.js';
 import type {
   AssignmentRecord,
   ConnectionIdentityRecord,
   ConnectionRecord,
   ControlRecord,
-  DerStatusRecord,
+  DerReportRecord,
   DeviceRecord,
   ExchangeRecord,
   MirrorRecord,
@@ -183,7 +184,7 @@ export class PartnerDomain {
     await Promise.all(mirrors
       .filter((mirror) => mirror.deviceLfdi === lFDI)
       .map((mirror) => this.#persistence.delete(connectionId, 'mirror', mirror.id)));
-    await this.#persistence.delete(connectionId, 'der-status', lFDI);
+    await Promise.all(derReports.map(({ path }) => this.#persistence.delete(connectionId, `der-${path}`, lFDI)));
     await this.#persistence.delete(connectionId, 'device', lFDI);
   }
 
@@ -462,14 +463,21 @@ export class PartnerDomain {
     return updated;
   }
 
-  async saveDerStatus(connectionId: string, lFDI: string, xml: string): Promise<void> {
+  async saveDerReport(connectionId: string, lFDI: string, recordType: DerReportRecord['recordType'], xml: string): Promise<void> {
     const now = this.#now();
-    const record: DerStatusRecord = { connectionId, recordType: 'der-status', id: lFDI, xml, createdAt: now, updatedAt: now };
-    await this.#persistence.put(record);
+    await this.#persistence.put({ connectionId, recordType, id: lFDI, xml, createdAt: now, updatedAt: now });
   }
 
-  async derStatus(connectionId: string, lFDI: string): Promise<string | undefined> {
-    return (await this.#persistence.get<DerStatusRecord>(connectionId, 'der-status', lFDI))?.xml;
+  async derReport(connectionId: string, lFDI: string, recordType: DerReportRecord['recordType']): Promise<string | undefined> {
+    return (await this.#persistence.get<DerReportRecord>(connectionId, recordType, lFDI))?.xml;
+  }
+
+  saveDerStatus(connectionId: string, lFDI: string, xml: string) {
+    return this.saveDerReport(connectionId, lFDI, 'der-status', xml);
+  }
+
+  derStatus(connectionId: string, lFDI: string) {
+    return this.derReport(connectionId, lFDI, 'der-status');
   }
 
   #sameMirror(existing: MirrorRecord, deviceLfdi: string): MirrorRecord {

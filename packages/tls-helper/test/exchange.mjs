@@ -120,6 +120,8 @@ for (const status of [301, 302]) test(status + ' redirects, method, origin, loop
   assert.equal(checks, 4);
   await x.exchange('GET', '/relative/from');
   assert.equal(checks, 6);
+  await assert.rejects(x.request('GET', '/1', { noRedirect: true }), { name: 'CsipProtocolError', status });
+  assert.equal(checks, 7);
   for (const [path, count] of [['/cross', 1], ['/loop', 1], ['/4', 4]]) {
     const n = checks;
     await assert.rejects(x.get(path), { name: 'CsipProtocolError' });
@@ -813,3 +815,13 @@ test('breaker failures and half-open probe stay connection scoped', async t => {
   await x.get('/reset');
   assert.deepEqual(p.requests, ['GET /independent', 'GET /probe', 'GET /reset']);
 });
+
+for (const [name, factory] of [['native', undefined], ['node', baseline]]) {
+  for (const second of ['/s/1','/s/2']) test(name + ' refuses duplicate Location headers ending in ' + second, { timeout: 10000 }, async t => {
+    const { SubscriptionClient } = await import('/tmp/package/dist/subscriptions.js');
+    const p = await peer(t, { response(_req, res) { res.writeHead(201, { location: ['/s/1', second] }).end(); } });
+    const client = new SubscriptionClient(p.transport(false, {}, factory), '/s');
+    await assert.rejects(client.post({ resource: '/a', callback: 'https://client.invalid/notice', limit: 1 }),
+      error => error.status === 201 || (name === 'native' && error.cause?.curlCode === 8));
+  });
+}

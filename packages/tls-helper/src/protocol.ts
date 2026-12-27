@@ -104,7 +104,7 @@ export function decode(frame: Buffer) {
 export type Reply = ReturnType<typeof decode>;
 
 /** Node's HTTP parser reads the received bytes, so it accepts the same answers as in the default transport. */
-export function answer(method: Method, reply: Reply) {
+export function answer(method: Method, reply: Reply, strict = false) {
   return new Promise<{ status: number; headers: Record<string, string>; body: string; tls: Reply['tls'] }>((resolve, reject) => {
     let at = 0;
     // In pieces like those of a socket, so that a large answer does not hold up the host.
@@ -124,6 +124,7 @@ export function answer(method: Method, reply: Reply) {
         if (status !== reply.status || status < 200 || status > 599) return reject(new Error('Unusable HTTP status'));
         const headers = Object.fromEntries(Object.entries(response.headers).map(([name, value]) =>
           [name, Array.isArray(value) ? value.join(', ') : value!]));
+        if (strict && (response.headersDistinct.location?.length ?? 0) > 1) delete headers.location;
         resolve({ status, headers, body: body.toString('utf8', 0, used), tls: reply.tls });
       });
     });

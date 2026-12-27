@@ -64,6 +64,7 @@ export class CsipDiscoveryError extends CsipProtocolError {
 }
 
 export interface ResourceClientOptions {
+  onRead?: (href: string, xml: string) => void;
   transport: CsipTransport;
   store: SessionStore;
   maxPages?: number;
@@ -84,6 +85,7 @@ export interface DerStatusOptions {
 }
 
 export class ResourceClient {
+  readonly #onRead?: ResourceClientOptions['onRead'];
   readonly #transport: CsipTransport;
   readonly #store: SessionStore;
   readonly #maxPages: number;
@@ -94,6 +96,7 @@ export class ResourceClient {
   readonly #listPages = new Map<string, Set<string>>();
 
   constructor(options: ResourceClientOptions) {
+    this.#onRead = options.onRead;
     this.#transport = options.transport;
     this.#store = options.store;
     this.#maxPages = options.maxPages ?? DEFAULT_MAX_LIST_PAGES;
@@ -359,6 +362,7 @@ export class ResourceClient {
     }
     const etag = response.headers.etag;
     if (response.status !== 304 && etag) await this.#store.saveResource(canonical, { etag, body });
+    this.#onRead?.(canonical, body);
     return parsed;
   }
 

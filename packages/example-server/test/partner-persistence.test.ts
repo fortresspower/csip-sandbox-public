@@ -1,3 +1,6 @@
+import request from 'supertest';
+import { serializeDERCapability } from '@fortress-csip/protocol';
+import { makePartnerApp } from '../src/partner-app.js';
 import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
@@ -33,6 +36,104 @@ for (const [name, factory] of [
   ['dynamodb', dynamoPair],
 ] as const) {
   describe(`${name} partner persistence contract`, () => {
+    it.each([
+      ['capability', '<?xml version="1.0" encoding="UTF-8"?><DERCapability xmlns="urn:ieee:std:2030.5:ns"><modesSupported>018000A0</modesSupported><rtgMaxChargeRateW><multiplier>0</multiplier><value>12000</value></rtgMaxChargeRateW><rtgMaxDischargeRateW><multiplier>0</multiplier><value>12000</value></rtgMaxDischargeRateW><rtgMaxVA><multiplier>0</multiplier><value>12000</value></rtgMaxVA><rtgMaxW><multiplier>0</multiplier><value>12000</value></rtgMaxW><rtgMaxWh><multiplier>1</multiplier><value>8601</value></rtgMaxWh><rtgMinPFOverExcited><displacement>800</displacement><multiplier>-3</multiplier></rtgMinPFOverExcited><rtgMinPFUnderExcited><displacement>-800</displacement><multiplier>-3</multiplier></rtgMinPFUnderExcited><type>83</type></DERCapability>'],
+      ['settings', '<?xml version="1.0" encoding="UTF-8"?><DERSettings xmlns="urn:ieee:std:2030.5:ns"><setGradW>10000</setGradW><setMaxW><multiplier>0</multiplier><value>9600</value></setMaxW><setSoftGradW>167</setSoftGradW><updatedTime>1800000000</updatedTime></DERSettings>'],
+      ['availability', '<?xml version="1.0" encoding="UTF-8"?><DERAvailability xmlns="urn:ieee:std:2030.5:ns"><availabilityDuration>0</availabilityDuration><readingTime>1800000000</readingTime><reservePercent>0</reservePercent><statWAvail><multiplier>0</multiplier><value>0</value></statWAvail></DERAvailability>'],
+    ])('round-trips the IEEE 2030.5-2018 %s document', async (path, xml) => {
+      const { app, domain } = makePartnerApp({ persistence: factory(() => 100).first, resolveConnection: () => 'a' });
+      await domain.createConnection('a', AGGREGATOR);
+      const { device } = await domain.registerDevice('a', DEVICE_ALPHA);
+      const href = `/sep2/r/${device.token}/${path}`;
+      await request(app).put(href).type('application/sep+xml').send(xml).expect(204);
+      await request(app).get(href).expect(200, xml);
+    });
+
+    const power = '<multiplier>-1</multiplier><value>-32768</value>';
+    const rating = '<multiplier>0</multiplier><value>65535</value>';
+    it.each([
+      ['capability', 'DERCapability', 'rtgMaxW', '<modesSupported>00FF</modesSupported>',
+        '<rtgMaxVA>' + rating + '</rtgMaxVA>', '<rtgMaxWh>' + rating + '</rtgMaxWh><type>1</type>'],
+      ['settings', 'DERSettings', 'setMaxW', '<setGradW>10</setGradW>',
+        '<setMaxVar>' + power + '</setMaxVar>', '<updatedTime>2</updatedTime>'],
+      ['availability', 'DERAvailability', 'statWAvail', '<readingTime>3</readingTime>',
+        '<statVarAvail>' + power + '</statVarAvail>', ''],
+    ])('validates and retains %s per device and connection', async (path, root, field, required, extra, end) => {
+      const pair = factory(() => 100);
+      const { app, domain } = makePartnerApp({ persistence: pair.first, resolveConnection: req => req.get('connection-id') ?? 'a' });
+      await domain.createConnection('a', AGGREGATOR);
+      await domain.createConnection('b', 'b'.repeat(40));
+      const { device } = await domain.registerDevice('a', DEVICE_ALPHA);
+      await domain.registerDevice('b', DEVICE_ALPHA);
+      const other = await domain.registerDevice('a', DEVICE_BETA);
+      const base = `/sep2/r/${device.token}`;
+      const href = `${base}/${path}`;
+      const client = request(app);
+      const put = (xml: string) => client.put(href).type('application/sep+xml').send(xml);
+      const ns = 'urn:ieee:std:2030.5:ns';
+      const quantity = `<${field}>${power}</${field}>`;
+      const xml = `<?xml version="1.0"?>\r\n<${root} xmlns="${ns}">\n  ${required}${extra}${quantity}${end}\n</${root}>\n`;
+      await client.get(href).expect(404);
+      await put(xml).expect(204);
+      await client.get(href).expect(200, xml);
+      await client.get(href.replace(device.token, other.device.token)).expect(404);
+      await client.get(href).set('connection-id', 'b').expect(404);
+      await put(xml).set('connection-id', 'b').expect(404);
+      const requiredName = required.slice(1, required.indexOf('>'));
+      for (const [invalid, element] of [
+        [xml.replaceAll(root, 'Other'), root],
+        [xml.replace(ns, 'http://ieee.org/2030.5'), root],
+        [xml.replaceAll(field, 'rtgW'), 'rtgW'],
+        [xml.replace(required, ''), requiredName],
+        [xml.replace(quantity, `<${field}>5</${field}>`), field],
+        [xml.replace(quantity, quantity.replace('-32768', '32768')), 'value'],
+        [xml.replace('-1<', '-129<'), 'multiplier'],
+        [xml.replace(power, '<value>1</value>'), 'multiplier'],
+        [xml.replace(power, '<multiplier>0</multiplier>'), 'value'],
+        [xml.replace(power, '<multiplier>0.5</multiplier><value>1</value>'), 'multiplier'],
+        [xml.replace('<value>', '<value xmlns="urn:other">'), 'value'],
+        [xml.replace(power, '<value>1</value><multiplier>0</multiplier>'), 'multiplier'],
+        [xml.replace(power, '<multiplier>0</multiplier><value>1.5</value>'), 'value'],
+        [xml.replace(quantity, quantity + quantity), field],
+        [xml.replace(required, '<unexpected/>' + required), 'unexpected'],
+        [xml.replace(required + extra, extra + required), requiredName],
+      ]) {
+        const response = await put(invalid).expect(400);
+        expect(response.body.error).toContain(element);
+        expect(response.body.error).not.toContain(invalid);
+        await client.get(href).expect(200, xml);
+      }
+      if (path === 'capability') {
+        await put(xml.replace(quantity, '')).expect(400);
+        await put(xml.replace('<type>1</type>', '')).expect(400);
+        await put(xml.replace('00FF', 'FFF')).expect(400);
+        await put(xml.replace('00FF', '0011223344')).expect(400);
+        await put(xml.replace('<rtgMaxWh>' + rating, '<rtgMaxWh>' + rating.replace('65535', '65536'))).expect(400);
+        await put(xml.replace('<rtgMaxVA>' + rating, '<rtgMaxVA>' + rating.replace('65535', '-1'))).expect(400);
+      }
+      if (path === 'settings') {
+        await put(xml.replace(quantity, '')).expect(400);
+        await put(xml.replace(end, '')).expect(400);
+        await put(xml.replace(end, '<setMinPF/>' + end)).expect(400);
+      }
+      expect(await domain.telemetry('a')).toHaveLength(1);
+      expect(await domain.telemetry('b')).toHaveLength(0);
+      const restarted = makePartnerApp({ persistence: pair.restart(), resolveConnection: () => 'a' });
+      await request(restarted.app).get(href).expect(200, xml);
+      if (path === 'capability') {
+        const legacy = serializeDERCapability({ rtgMaxW: 1000, rtgMaxWh: 2000 });
+        await put(legacy.replace(ns, 'http://ieee.org/2030.5')).expect(400);
+        await put(legacy).expect(204);
+        await put(legacy.replace('2000', rating)).expect(400);
+        await put(legacy.replace('1000', power)).expect(400);
+        await put(legacy.replace('</DERCapability>', '<type>1</type></DERCapability>')).expect(400);
+        await client.get(href).expect(200, legacy);
+      }
+      await domain.deleteDevice('a', DEVICE_ALPHA);
+      await domain.registerDevice('a', DEVICE_ALPHA);
+      await client.get(href).expect(404);
+    });
+
     it('retains active configuration across server reconstruction and enforces one-device assignment', async () => {
       let clock = 1_000;
       const pair = factory(() => clock);
