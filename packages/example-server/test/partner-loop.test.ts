@@ -157,13 +157,25 @@ describe('production-shaped partner loop', () => {
       resources,
       source: {
         async read(lFDI) {
-          return { timestamp: clock, activePowerW: -2_850, status: { stateOfChargePercent: 49 }, extensions: [{ mRID: 'fortress:soh', value: 98, uom: 0 }] };
+          return { timestamp: clock, activePowerW: -2_850, capability: { maxPowerW: 12000 }, status: { stateOfChargePercent: 49 }, extensions: [{ mRID: 'fortress:soh', value: 98, uom: 0 }] };
         },
       },
       now: () => clock,
     });
     const [profile] = await telemetry.discover('/sep2/capability', new Set([DEVICE_ALPHA]));
-    expect(await telemetry.publish(profile)).toMatchObject({ sent: 3, quarantined: 0 });
+    const base = deviceAlpha.href.replace(/\/device$/, '');
+    const list = await request(app).get(`${base}/ders`).expect(200);
+    expect(list.text.match(/<DER\w+Link[^>]*>/g)).toEqual([
+      `<DERAvailabilityLink href="${base}/availability"/>`,
+      `<DERCapabilityLink href="${base}/capability"/>`,
+      `<DERSettingsLink href="${base}/settings"/>`,
+      `<DERStatusLink href="${base}/status"/>`,
+    ]);
+    expect(profile.derStatusHref).toBe(`${base}/status`);
+    expect(profile.derCapabilityHref).toBe(`${base}/capability`);
+    expect(await telemetry.publish(profile)).toMatchObject({ sent: 4, quarantined: 0 });
+    const capability = await request(app).get(profile.derCapabilityHref!).expect(200);
+    expect(capability.text).toContain('<rtgMaxW>12000</rtgMaxW>');
     expect((await domain.responses('partner-a')).map((entry) => entry.category)).toEqual(expect.arrayContaining([
       'status-1', 'status-2', 'status-3',
     ]));

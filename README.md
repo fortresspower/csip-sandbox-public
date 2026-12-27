@@ -223,6 +223,15 @@ scaffold and so a future/your-own client can exercise the rest of the surface:
 - `GET /dcap` — minimal discovery (`DeviceCapability`).
 - `PUT /edev/0/der/0/ders` — a `DERStatus` route (operational state / connection / SoC).
 
+On the connection-scoped server, `GET /sep2/r/{deviceToken}/ders` advertises four links.
+Follow them to `PUT` or `GET` the latest XML at `/sep2/r/{deviceToken}/availability`,
+`/sep2/r/{deviceToken}/capability`, `/sep2/r/{deviceToken}/settings`, and
+`/sep2/r/{deviceToken}/status`. GET returns the XML text as received after the text decoder
+removes any byte order mark. It returns 404 until the first accepted report.
+Availability, capability, and settings use the IEEE 2030.5-2018 namespace `urn:ieee:std:2030.5:ns`.
+Standard capability reports require `modesSupported`, `rtgMaxW`, and `type`. The server also
+accepts the client's scalar capability ratings in that namespace. A report cannot mix the two forms.
+
 ### Production-shaped client core
 
 The reusable `client-core` is the contract for a deployed integration. It follows advertised,
