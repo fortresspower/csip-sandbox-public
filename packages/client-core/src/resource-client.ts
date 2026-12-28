@@ -3,6 +3,7 @@ import {
   parseDERProgramList,
   parseDefaultDERControl,
   parseDERCurve,
+  parseDERCurveList,
   parseDERControlList,
   parseDERList,
   parseDeviceCapability,
@@ -216,6 +217,11 @@ export class ResourceClient {
 
   async derCurve(href: string): Promise<CsipDerCurve> {
     return this.#read(href, parseDERCurve);
+  }
+
+  /** Reads every DERCurve of the DERCurveList a DERProgram links, page by page like the other lists. */
+  async derCurves(href: string): Promise<CsipDerCurve[]> {
+    return (await this.#walkList(href, parseDERCurveList, 'DERCurveList')).items;
   }
 
   async mirrorUsagePoints(href: string): Promise<CsipMirrorUsagePoint[]> {

@@ -321,6 +321,9 @@ available for events and takes the same integer as `opModFixedW` (−10000 to 10
 
 Discovery exposes `defaultControlHref` when a default exists. Read it with
 `ResourceClient.defaultDerControl()` and follow voltage curve links with `ResourceClient.derCurve()`.
+`ResourceClient.derPrograms()` returns a program's `DERCurveListLink` when it has one, and
+`ResourceClient.derCurves()` reads every curve of that list. Discovery and the control poller do
+not read the list; a client that must read the curves of its programs calls it itself.
 Grid events appear on the control list until their interval ends, including cancelled events
 with status 2. The default remains available throughout. Applying the settings and restoring
 the default on cancellation or expiry are responsibilities of the consuming device.
